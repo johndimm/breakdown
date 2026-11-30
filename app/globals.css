@@ -559,6 +559,17 @@ button:focus {
   text-decoration: underline;
 }
 
+.author-link {
+  font-size: 11px;
+  color: #999;
+  text-decoration: none;
+  font-weight: normal;
+}
+.author-link:hover {
+  color: #221177;
+  text-decoration: underline;
+}
+
 .subtitle-div {
   font-size: 10pt;
   font-style: italic;

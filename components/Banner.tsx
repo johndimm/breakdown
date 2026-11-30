@@ -32,6 +32,7 @@ export default function Banner({
       <div className="banner-left">
         <div className="title-div">
           <a href="/" className="home-link">{title}</a>
+          <a href="https://johndimm.org" className="author-link">johndimm.org</a>
         </div>
         {description && (
           <div className="subtitle-div">
