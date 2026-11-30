@@ -26,39 +26,35 @@ export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, 
   const initialSettings = useMemo(() => {
     const dimSet = new Set(meta.dimensions);
     const measureSet = new Set(meta.measures.filter((m) => m !== "count"));
+    const colMap = new Map(meta.columns.map((c) => [c.name, c]));
 
-    return meta.columns.map((col): ColumnSetting => {
-      const card = allCardinalities[col.name] || 0;
-      const samples = db.getSampleValues(col.name, 4);
-      if (measureSet.has(col.name)) {
-        return {
-          name: col.name,
-          originalType: col.type,
-          role: "measure",
-          agg: meta.measureAgg[col.name] || "SUM",
-          cardinality: card,
-          samples,
-        };
-      }
-      if (dimSet.has(col.name)) {
-        return {
-          name: col.name,
-          originalType: col.type,
-          role: "dimension",
-          agg: "SUM",
-          cardinality: card,
-          samples,
-        };
-      }
+    function makeSetting(name: string, role: "dimension" | "measure" | "excluded"): ColumnSetting {
+      const col = colMap.get(name);
+      const card = allCardinalities[name] || 0;
+      const samples = db.getSampleValues(name, 4);
       return {
-        name: col.name,
-        originalType: col.type,
-        role: "excluded",
-        agg: "SUM",
+        name,
+        originalType: col?.type || "TEXT",
+        role,
+        agg: role === "measure" ? (meta.measureAgg[name] || "SUM") : "SUM",
         cardinality: card,
         samples,
       };
-    });
+    }
+
+    // Build in order: dimensions (sorted), measures, excluded
+    const result: ColumnSetting[] = [];
+    for (const d of meta.dimensions) result.push(makeSetting(d, "dimension"));
+    for (const m of meta.measures) {
+      if (m === "count") continue;
+      result.push(makeSetting(m, "measure"));
+    }
+    for (const col of meta.columns) {
+      if (!dimSet.has(col.name) && !measureSet.has(col.name)) {
+        result.push(makeSetting(col.name, "excluded"));
+      }
+    }
+    return result;
   }, [meta, allCardinalities, db]);
 
   const [settings, setSettings] = useState<ColumnSetting[]>(initialSettings);
@@ -76,6 +72,23 @@ export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, 
     setSettings((prev) => {
       const next = [...prev];
       next[index] = { ...next[index], agg };
+      return next;
+    });
+  }
+
+  function moveWithinRole(index: number, direction: -1 | 1) {
+    setSettings((prev) => {
+      const item = prev[index];
+      const sameRole = prev
+        .map((s, i) => ({ s, i }))
+        .filter((x) => x.s.role === item.role);
+      const posInRole = sameRole.findIndex((x) => x.i === index);
+      const targetPos = posInRole + direction;
+      if (targetPos < 0 || targetPos >= sameRole.length) return prev;
+      const targetIndex = sameRole[targetPos].i;
+      const next = [...prev];
+      next[index] = prev[targetIndex];
+      next[targetIndex] = prev[index];
       return next;
     });
   }
@@ -148,21 +161,33 @@ export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, 
     return (
       <>
         <tr className="schema-section-row">
-          <td colSpan={5}>
+          <td colSpan={6}>
             <span className="schema-section-title">{title}</span>
             <span className="schema-section-desc"> &mdash; {description}</span>
           </td>
         </tr>
         {items.length === 0 && (
           <tr className="schema-row">
-            <td colSpan={5} className="schema-empty">None</td>
+            <td colSpan={6} className="schema-empty">None</td>
           </tr>
         )}
-        {items.map((s) => {
+        {items.map((s, posInSection) => {
           const idx = settings.indexOf(s);
           const pct = totalRows > 0 ? Math.round((s.cardinality / totalRows) * 100) : 0;
           return (
             <tr key={s.name} className="schema-row">
+              <td className="schema-col-order">
+                <button
+                  className="schema-arrow"
+                  disabled={posInSection === 0}
+                  onClick={() => moveWithinRole(idx, -1)}
+                >&#x25B2;</button>
+                <button
+                  className="schema-arrow"
+                  disabled={posInSection === items.length - 1}
+                  onClick={() => moveWithinRole(idx, 1)}
+                >&#x25BC;</button>
+              </td>
               <td className="schema-col-name">{s.name.replace(/_/g, " ")}</td>
               <td className="schema-col-card">
                 {s.cardinality.toLocaleString()}
@@ -230,6 +255,7 @@ export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, 
       <table className="schema-table">
         <thead>
           <tr>
+            <th></th>
             <th>Column</th>
             <th>Distinct Values</th>
             <th>Samples</th>

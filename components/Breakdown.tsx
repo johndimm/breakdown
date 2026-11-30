@@ -217,6 +217,9 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
 
     // If filtering on the current groupBy, switch to a more interesting dimension
     if (dim === groupBy && meta) {
+      const etcDim = dim + "_etc";
+      const hasEtc = meta.dimensions.includes(etcDim);
+
       const newFilter = `"${dim}" = '${value.replace(/'/g, "''")}'`;
       const parts: string[] = [newFilter];
       for (const [d, v] of Object.entries(filters)) {
@@ -226,13 +229,18 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
       if (sc) parts.push(sc);
       const newWhere = parts.join(" AND ");
       const newCounts = dbRef.current.queryCounts(meta.dimensions, newWhere);
-      const mv = meta.multiValueColumns;
-      const maxCard = (d: string) =>
-        mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
-      const best = meta.dimensions
-        .filter((d) => d !== dim && !d.endsWith("_etc") && (newCounts[d] || 0) > 1 && (newCounts[d] || 0) <= maxCard(d))
-        .sort((a, b) => (newCounts[b] || 0) - (newCounts[a] || 0))[0];
-      if (best) setGroupBy(best);
+
+      if (hasEtc && (newCounts[etcDim] || 0) > 1) {
+        setGroupBy(etcDim);
+      } else {
+        const mv = meta.multiValueColumns;
+        const maxCard = (d: string) =>
+          mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
+        const best = meta.dimensions
+          .filter((d) => d !== dim && !d.endsWith("_etc") && (newCounts[d] || 0) > 1 && (newCounts[d] || 0) <= maxCard(d))
+          .sort((a, b) => (newCounts[b] || 0) - (newCounts[a] || 0))[0];
+        if (best) setGroupBy(best);
+      }
     }
   }
 

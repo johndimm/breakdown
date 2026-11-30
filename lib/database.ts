@@ -126,6 +126,31 @@ export class BreakdownDatabase {
         if (val.includes(", ")) hitCount++;
       }
       if (hitCount / SAMPLE_SIZE > 0.1) {
+        // Verify it's truly multi-value: parts after the comma should also appear
+        // as standalone values elsewhere. If "Action, Comedy" is multi-value,
+        // "Comedy" should appear on its own in other rows.
+        const standalone = new Set<string>();
+        const afterParts = new Set<string>();
+        const checkSize = Math.min(rows.length, 1000);
+        for (let i = 0; i < checkSize; i++) {
+          const val = rows[i][rawName] || "";
+          if (!val.includes(", ")) {
+            standalone.add(val);
+          } else {
+            const parts = val.split(", ");
+            for (let p = 1; p < parts.length; p++) {
+              afterParts.add(parts[p].trim());
+            }
+          }
+        }
+        let matchCount = 0;
+        for (const part of afterParts) {
+          if (standalone.has(part)) matchCount++;
+        }
+        const overlapRatio = afterParts.size > 0 ? matchCount / afterParts.size : 0;
+        // If fewer than 40% of after-comma parts appear standalone, it's not a list
+        if (overlapRatio < 0.4) continue;
+
         multiValueRaw.add(rawName);
         multiValueClean.add(dim);
         let maxP = 1;

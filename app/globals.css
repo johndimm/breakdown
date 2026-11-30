@@ -123,6 +123,30 @@ button:focus {
   vertical-align: middle;
 }
 
+.schema-col-order {
+  width: 24px;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.schema-arrow {
+  display: inline-block;
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 10px;
+  color: #888;
+  padding: 0 1px;
+  line-height: 1;
+}
+.schema-arrow:hover:not(:disabled) {
+  color: #221177;
+}
+.schema-arrow:disabled {
+  color: #ddd;
+  cursor: default;
+}
+
 .schema-col-name {
   font-weight: 600;
   white-space: nowrap;
