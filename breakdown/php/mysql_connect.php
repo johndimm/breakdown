@@ -1,7 +1,7 @@
 <?php
     // Installation:  supply the missing credentials
-    $mysql_host = "";
-    $mysql_user = "";
-    $mysql_password = "";
-    $mysql_database = "";
+    $mysql_host = "localhost";
+    $mysql_user = "breakdown";
+    $mysql_password = "breakdown";
+    $mysql_database = "breakdown";
 ?>

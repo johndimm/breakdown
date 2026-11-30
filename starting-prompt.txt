@@ -1,0 +1,31 @@
+This project was last touched 6 years ago.  It was one of my first react apps and I did it without any framework.  Time for a major update. 
+
+It is running locally:  http://localhost:8000/breakdown/
+
+Tasks:
+
+- Update to latest react and node
+
+- Make it a nextjs app.  Should we do this in a new directory or make the changes in place?
+
+- It can get its input data from two sources:
+
+  - a mysql database
+  - a csv file on your computer.  It loads the data into a lovefield db.
+  
+I want to add a third source:
+
+  - fetch csv from a URL.  Example:
+
+  ?url=https%3A%2F%2Fquery.data.world%2Fs%2F45jwacgkggx55n2p3yox4qyiug7n6l
+
+Given all that, I will set it up on vercel and test with a csv URL.
+
+Further tasks:
+
+- Replace lovefield with sqlite wasm.
+
+- There is no title on the page.  We could encode one in the url.
+
+  ?title=Olympics
+
