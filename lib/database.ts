@@ -457,9 +457,9 @@ export class BreakdownDatabase {
         for (const part of afterParts) {
           if (standalone.has(part)) matchCount++;
         }
-        const overlapRatio = afterParts.size > 0 ? matchCount / afterParts.size : 0;
-        // If fewer than 40% of after-comma parts appear standalone, it's not a list
-        if (overlapRatio < 0.4) continue;
+        const forwardRatio = afterParts.size > 0 ? matchCount / afterParts.size : 0;
+        const reverseRatio = standalone.size > 0 ? matchCount / standalone.size : 0;
+        if (forwardRatio < 0.2 && reverseRatio < 0.4) continue;
 
         multiValueRaw.add(rawName);
         multiValueClean.add(dim);

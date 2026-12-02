@@ -256,9 +256,11 @@ export default function Breakdown({ csvUrl, directCsvUrl, title, viewSql }: Brea
     setFilters((prev) => {
       const next = { ...prev };
       delete next[dim];
+      const etcDim = dim + "_etc";
+      if (next[etcDim] != null) delete next[etcDim];
       return next;
     });
-    if (lastFilter === dim) setLastFilter(null);
+    if (lastFilter === dim || lastFilter === dim + "_etc") setLastFilter(null);
   }
 
   function slideDim(dim: string, currentValue: string, direction: number) {
