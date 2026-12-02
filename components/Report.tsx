@@ -44,7 +44,7 @@ export default function Report({
   onAddFilter,
   onDimValuesUpdated,
 }: ReportProps) {
-  const [orderBy, setOrderBy] = useState(measures[0] || "count");
+  const [orderBy, setOrderBy] = useState("count");
   const [sortDir, setSortDir] = useState<"ASC" | "DESC">("DESC");
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [detailRows, setDetailRows] = useState<Record<string, string | number>[]>([]);

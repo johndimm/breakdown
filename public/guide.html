@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Guide · Breakdown</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { min-height: 100vh; background: #fff; color: #333; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .bar { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 2px solid #221177; }
+    .left { display: flex; align-items: center; gap: 10px; }
+    .chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #ddd; background: #f5f5f5; color: #333; border-radius: 10px; padding: 8px 12px; font-size: 13px; text-decoration: none; }
+    .chip:hover { background: #eee; }
+    main { max-width: 680px; margin: 0 auto; padding: 56px 24px; }
+    h1 { font-size: 34px; color: #221177; }
+    .sub { font-size: 18px; color: #888; margin-top: 10px; }
+    .body { margin-top: 28px; font-size: 15.5px; line-height: 1.7; color: #444; }
+    h2 { font-size: 20px; color: #221177; margin-top: 36px; margin-bottom: 12px; }
+    p { margin-bottom: 12px; }
+    ul, ol { margin: 12px 0 12px 24px; }
+    li { margin: 6px 0; line-height: 1.6; }
+    strong { color: #222; }
+    code { background: #f3f3f6; padding: 2px 6px; border-radius: 4px; font-size: 14px; }
+    .footer { margin-top: 36px; padding-top: 22px; border-top: 1px solid #ddd; display: flex; flex-wrap: wrap; align-items: center; gap: 20px; font-size: 14px; }
+    .primary { background: #221177; color: #fff; font-weight: 600; border-radius: 10px; padding: 10px 18px; text-decoration: none; }
+    .muted { color: #888; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <div class="left">
+      <span style="font-size:17px;font-weight:600;color:#221177;">Breakdown</span>
+    </div>
+    <a class="chip" href="/">Open app ↗</a>
+  </div>
+  <main>
+    <h1>User Guide</h1>
+    <p class="sub">Interactive pivot-style data exploration</p>
+
+    <div class="body">
+      <h2>What it does</h2>
+      <p>Breakdown takes a dataset — CSV, SQLite, or MySQL — and turns it into an interactive pivot table. It automatically classifies columns as dimensions (categories to group by) or measures (numbers to aggregate), and lets you slice and filter the data with a click.</p>
+
+      <h2>Loading data</h2>
+      <p>The <strong>Open</strong> page offers three ways to load data:</p>
+      <ul>
+        <li><strong>From the Internet</strong> — pick a sample dataset (Movies, Olympics) or paste a CSV URL.</li>
+        <li><strong>From your computer</strong> — upload a CSV or SQLite file.</li>
+        <li><strong>From a database</strong> — connect to a MySQL server with host, port, user, password, and a SQL query.</li>
+      </ul>
+      <p>For SQLite files with multiple tables and foreign keys, Breakdown automatically joins them into a single denormalized view.</p>
+
+      <h2>The Explore page</h2>
+      <p>Once data is loaded, you are on the Explore page:</p>
+      <ul>
+        <li><strong>Dimension buttons</strong> (left column) — click any dimension to group the data by it. The number next to each dimension shows its cardinality.</li>
+        <li><strong>Pivot table</strong> (main area) — shows each value of the selected dimension with its measures (sums, averages) and a bar chart.</li>
+        <li><strong>Count column</strong> — click a count to expand and see the individual rows behind that group.</li>
+        <li><strong>Column headers</strong> — click to sort by that measure. Click again to reverse.</li>
+        <li><strong>Filter</strong> — click any row to filter the data to that value. Active filters appear as removable chips. Click a chip's × to remove it.</li>
+        <li><strong>Search</strong> — type in the search box and press Enter or click the magnifying glass to filter dimension values by text.</li>
+      </ul>
+
+      <h2>Summary vs. Detail</h2>
+      <p>Toggle between <strong>Summary</strong> (the pivot table) and <strong>Detail</strong> (a flat table of individual rows matching the current filters).</p>
+
+      <h2>The Schema page</h2>
+      <p>Click <strong>Schema</strong> in the banner to review and adjust the automatic column classification:</p>
+      <ul>
+        <li><strong>View</strong> — for database data, shows the auto-join SQL that created the denormalized view.</li>
+        <li><strong>Data Transformations</strong> — reassign columns between dimensions and measures, change aggregation (SUM vs. AVG), and select which measure to use for the bar chart.</li>
+      </ul>
+      <p>Changes take effect immediately when you confirm.</p>
+
+      <h2>Navigation</h2>
+      <p>The banner stays constant across all pages:</p>
+      <ul>
+        <li><strong>Explore</strong> — the pivot table (only visible after data is loaded).</li>
+        <li><strong>Schema</strong> — column classification and transforms.</li>
+        <li><strong>Open</strong> — load a new dataset. Switching here does not lose your current data — you can go back to Explore instantly.</li>
+      </ul>
+
+      <h2>As a Datasette plugin</h2>
+      <p>Breakdown is also available as <code>datasette-breakdown</code>, a pip-installable plugin for Datasette. It adds a "Breakdown" link to any table or database view in Datasette, loading the data directly.</p>
+    </div>
+
+    <div class="footer">
+      <a class="primary" href="/">Open Breakdown ↗</a>
+      <a class="muted" href="https://github.com/johndimm/breakdown" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </main>
+</body>
+</html>

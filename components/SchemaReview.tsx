@@ -3,6 +3,15 @@
 import { useState, useMemo } from "react";
 import { BreakdownDatabase, DatasetMeta, ColumnInfo, Transform } from "@/lib/database";
 
+function formatSql(sql: string): string {
+  return sql
+    .replace(/\bSELECT\b/gi, "SELECT\n  ")
+    .replace(/,\s*"/g, ',\n  "')
+    .replace(/\bFROM\b/gi, "\nFROM")
+    .replace(/\bLEFT JOIN\b/gi, "\nLEFT JOIN")
+    .replace(/\bON\b/gi, "\n  ON");
+}
+
 interface ColumnSetting {
   name: string;
   originalType: "TEXT" | "REAL";
@@ -233,10 +242,19 @@ export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, 
 
   return (
     <div className="schema-review">
-      <h1 className="catalog-title">Breakdown</h1>
       <p className="schema-subtitle">
         {totalRows.toLocaleString()} rows, {settings.length} columns
       </p>
+
+      {db.viewSql && (
+        <div className="schema-transforms">
+          <h3>View</h3>
+          <p className="schema-transforms-desc">
+            How the data was assembled from the database:
+          </p>
+          <pre className="schema-sql">{formatSql(db.viewSql)}</pre>
+        </div>
+      )}
 
       {meta.transforms.length > 0 && (
         <div className="schema-transforms">

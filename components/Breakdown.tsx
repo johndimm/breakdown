@@ -8,6 +8,7 @@ import Dimension from "./Dimension";
 import Report from "./Report";
 import Detail from "./Detail";
 import SchemaReview from "./SchemaReview";
+import Footer from "./Footer";
 
 const MAX_DIMENSION_CARDINALITY = 1000;
 const MAX_MULTIVALUE_CARDINALITY = 50;
@@ -29,10 +30,12 @@ const SAMPLE_DATASETS = [
 
 interface BreakdownProps {
   csvUrl?: string;
+  directCsvUrl?: string;
   title?: string;
+  viewSql?: string;
 }
 
-export default function Breakdown({ csvUrl, title }: BreakdownProps) {
+export default function Breakdown({ csvUrl, directCsvUrl, title, viewSql }: BreakdownProps) {
   const dbRef = useRef<BreakdownDatabase>(new BreakdownDatabase());
   const [meta, setMeta] = useState<DatasetMeta | null>(null);
   const [loading, setLoading] = useState(false);
@@ -45,6 +48,7 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
   const [dimValues, setDimValues] = useState<Record<string, string[]>>({});
   const [showSummary, setShowSummary] = useState(true);
   const [showSettings, setShowSettings] = useState(false);
+  const [showImport, setShowImport] = useState(false);
   const [barMeasure, setBarMeasure] = useState("count");
   const [searchText, setSearchText] = useState("");
   const [activeSearch, setActiveSearch] = useState("");
@@ -155,7 +159,7 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
         setDimValues({});
         setActiveSearch("");
         setSearchText("");
-        setShowSettings(true);
+        setShowSettings(false);
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : "Unknown error";
         setError("Error loading data: " + message);
@@ -166,21 +170,25 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
     []
   );
 
-  // Fetch CSV from URL
+  // Fetch CSV from URL (proxied for cross-origin, direct for same-origin)
   useEffect(() => {
-    if (!csvUrl) return;
+    const url = directCsvUrl || csvUrl;
+    if (!url) return;
     setLoading(true);
-    fetch(`/api/fetch-csv?url=${encodeURIComponent(csvUrl)}`)
+    const fetchUrl = directCsvUrl ? url : `/api/fetch-csv?url=${encodeURIComponent(url)}`;
+    fetch(fetchUrl)
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.text();
       })
-      .then((text) => loadData(text))
+      .then((text) => loadData(text).then(() => {
+        if (viewSql) dbRef.current.viewSql = viewSql;
+      }))
       .catch((err) => {
         setError(`Failed to fetch CSV: ${err.message}`);
         setLoading(false);
       });
-  }, [csvUrl, loadData]);
+  }, [csvUrl, directCsvUrl, viewSql, loadData]);
 
   // Refresh counts when filters change, and fix groupBy if it's now too large
   useEffect(() => {
@@ -275,15 +283,80 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
     setActiveSearch(searchText);
   }
 
+  const loadSqlite = useCallback(
+    async (buffer: ArrayBuffer, tableName?: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        await dbRef.current.loadSqliteFile(buffer, tableName);
+        const newMeta = dbRef.current.meta;
+        if (!newMeta) {
+          setError("No data found in database");
+          setLoading(false);
+          return;
+        }
+
+        const initialCounts = dbRef.current.queryCounts(newMeta.dimensions, "");
+        const mv = newMeta.multiValueColumns;
+        const maxCard = (d: string) =>
+          mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
+        const dimSet = new Set(newMeta.dimensions.map((d) => d.toLowerCase()));
+        newMeta.dimensions = newMeta.dimensions.filter((d) => {
+          if ((initialCounts[d] || 0) <= 1) return false;
+          const lower = d.toLowerCase();
+          if (lower.endsWith("code") && dimSet.has(lower.slice(0, -4))) return false;
+          if (lower.endsWith("_code") && dimSet.has(lower.slice(0, -5))) return false;
+          return true;
+        });
+        newMeta.dimensions.sort((a, b) => {
+          const ca = initialCounts[a] || 0;
+          const cb = initialCounts[b] || 0;
+          const aVisible = ca <= maxCard(a);
+          const bVisible = cb <= maxCard(b);
+          if (aVisible !== bVisible) return aVisible ? -1 : 1;
+          return cb - ca;
+        });
+        setCounts(initialCounts);
+        setMeta(newMeta);
+        const firstVisible = newMeta.dimensions.find(
+          (d) => (initialCounts[d] || 0) <= maxCard(d)
+        ) || newMeta.dimensions[0] || "";
+        setGroupBy(firstVisible);
+        setFilters({});
+        setLastFilter(null);
+        setDimValues({});
+        setActiveSearch("");
+        setSearchText("");
+        setShowSettings(false);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "Unknown error";
+        setError("Error loading database: " + message);
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
+
   function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      const text = evt.target?.result as string;
-      loadData(text);
-    };
-    reader.readAsText(file);
+    const ext = file.name.split(".").pop()?.toLowerCase();
+    if (ext === "db" || ext === "sqlite" || ext === "sqlite3") {
+      const reader = new FileReader();
+      reader.onload = (evt) => {
+        const buffer = evt.target?.result as ArrayBuffer;
+        loadSqlite(buffer);
+      };
+      reader.readAsArrayBuffer(file);
+    } else {
+      const reader = new FileReader();
+      reader.onload = (evt) => {
+        const text = evt.target?.result as string;
+        loadData(text);
+      };
+      reader.readAsText(file);
+    }
   }
 
   async function mysqlQuery(query: string): Promise<string> {
@@ -328,21 +401,51 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
     () => meta?.measures.filter((m) => m !== "count") || [],
     [meta]
   );
-  const pageTitle = title || (meta ? "Breakdown" : "");
+  const pageTitle = title || "Breakdown";
   const description = meta
     ? `${dbRef.current.getTotalRows("")} rows, ${meta.dimensions.length} dimensions, ${aggregates.length} measures`
     : "";
 
-  // No data yet — show import UI
-  if (!meta && !loading) {
-    return (
-      <div className="import-screen">
-        <h1 className="catalog-title">Breakdown</h1>
-        <p className="catalog-subtitle">
-          Interactive pivot-style data exploration.
-        </p>
+  function goHome() {
+    setShowImport(true);
+    setShowSettings(false);
+  }
 
-        <div className="import-sections">
+  function goExplore() {
+    setShowImport(false);
+    setShowSettings(false);
+  }
+
+  const page = (!meta && !loading) || showImport ? "import" as const : showSettings ? "settings" as const : "explore" as const;
+
+  const banner = (
+    <Banner
+      title={pageTitle}
+      description={description}
+      searchText={searchText}
+      onSearchChange={setSearchText}
+      onSearch={handleSearch}
+      showSummary={showSummary}
+      onToggleSummary={() => setShowSummary(!showSummary)}
+      onGoHome={goHome}
+      onGoExplore={goExplore}
+      onOpenSettings={() => { setShowSettings(true); setShowImport(false); }}
+      hasData={!!meta}
+      page={page}
+    />
+  );
+
+  // Show import UI
+  if ((!meta && !loading) || showImport) {
+    return (
+      <div className="breakdown-app">
+        {banner}
+        <div className="import-screen">
+          <p className="catalog-subtitle">
+            Interactive pivot-style data exploration.
+          </p>
+
+          <div className="import-sections">
           <div className="import-card">
             <h3>From the Internet</h3>
             <div className="sample-list">
@@ -384,13 +487,13 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
           </div>
 
           <div className="import-card">
-            <h3>From Your Computer</h3>
+            <h3>From Your Computer (CSV or SQLite)</h3>
             <label className="import-btn">
-              Choose CSV File
+              Choose File
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".csv,.tsv,.txt"
+                accept=".csv,.tsv,.txt,.db,.sqlite,.sqlite3"
                 onChange={handleFileUpload}
               />
             </label>
@@ -447,27 +550,37 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
             {error && <p className="mysql-error">{error}</p>}
           </div>
         </div>
+        </div>
+        <Footer />
       </div>
     );
   }
 
   if (loading) {
     return (
-      <div className="loading">
-        <div className="spinner" />
-        <p>Loading data...</p>
+      <div className="breakdown-app">
+        {banner}
+        <div className="loading">
+          <div className="spinner" />
+          <p>Loading data...</p>
+        </div>
+        <Footer />
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="error-screen">
-        <h2>Error</h2>
-        <p>{error}</p>
-        <button onClick={() => { setError(null); setMeta(null); }}>
-          Try again
-        </button>
+      <div className="breakdown-app">
+        {banner}
+        <div className="error-screen">
+          <h2>Error</h2>
+          <p>{error}</p>
+          <button onClick={() => { setError(null); setMeta(null); }}>
+            Try again
+          </button>
+        </div>
+        <Footer />
       </div>
     );
   }
@@ -476,40 +589,35 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
 
   if (showSettings) {
     return (
-      <SchemaReview
-        db={dbRef.current}
-        meta={meta}
-        barMeasure={barMeasure}
-        onConfirm={(newMeta, newBarMeasure) => {
-          setMeta(newMeta);
-          setBarMeasure(newBarMeasure);
-          const newCounts = dbRef.current.queryCounts(newMeta.dimensions, "");
-          setCounts(newCounts);
-          const mv = newMeta.multiValueColumns;
-          const maxCard = (d: string) =>
-            mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
-          const firstVisible = newMeta.dimensions.find(
-            (d) => (newCounts[d] || 0) <= maxCard(d)
-          ) || newMeta.dimensions[0] || "";
-          setGroupBy(firstVisible);
-          setShowSettings(false);
-        }}
-      />
+      <div className="breakdown-app">
+        {banner}
+        <SchemaReview
+          db={dbRef.current}
+          meta={meta}
+          barMeasure={barMeasure}
+          onConfirm={(newMeta, newBarMeasure) => {
+            setMeta(newMeta);
+            setBarMeasure(newBarMeasure);
+            const newCounts = dbRef.current.queryCounts(newMeta.dimensions, "");
+            setCounts(newCounts);
+            const mv = newMeta.multiValueColumns;
+            const maxCard = (d: string) =>
+              mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
+            const firstVisible = newMeta.dimensions.find(
+              (d) => (newCounts[d] || 0) <= maxCard(d)
+            ) || newMeta.dimensions[0] || "";
+            setGroupBy(firstVisible);
+            setShowSettings(false);
+          }}
+        />
+        <Footer />
+      </div>
     );
   }
 
   return (
     <div className="breakdown-app">
-      <Banner
-        title={pageTitle}
-        description={description}
-        searchText={searchText}
-        onSearchChange={setSearchText}
-        onSearch={handleSearch}
-        showSummary={showSummary}
-        onToggleSummary={() => setShowSummary(!showSummary)}
-        onOpenSettings={() => setShowSettings(true)}
-      />
+      {banner}
 
       <div className="content">
         <div className="dimensions-div">
@@ -559,6 +667,7 @@ export default function Breakdown({ csvUrl, title }: BreakdownProps) {
           )}
         </div>
       </div>
+      <Footer />
     </div>
   );
 }

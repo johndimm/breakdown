@@ -24,6 +24,12 @@ interface ExecResult {
   values: (string | number | null)[][];
 }
 
+let wasmBasePath = "";
+
+export function setWasmBasePath(path: string) {
+  wasmBasePath = path.endsWith("/") ? path : path + "/";
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let sqlPromise: Promise<any> | null = null;
 
@@ -32,7 +38,7 @@ async function getSqlJs() {
     sqlPromise = import("sql.js").then((mod) => {
       const initSqlJs = mod.default;
       return initSqlJs({
-        locateFile: () => "/sql-wasm.wasm",
+        locateFile: () => `${wasmBasePath}sql-wasm.wasm`,
       });
     });
   }
@@ -66,13 +72,316 @@ export class BreakdownDatabase {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private db: any = null;
   private _meta: DatasetMeta | null = null;
+  private _viewSql: string | null = null;
 
   get meta(): DatasetMeta | null {
     return this._meta;
   }
 
+  get viewSql(): string | null {
+    return this._viewSql;
+  }
+
+  set viewSql(sql: string | null) {
+    this._viewSql = sql;
+  }
+
+  private static readonly NUMERIC_TYPES = ["INTEGER", "REAL", "NUMERIC", "FLOAT", "DOUBLE", "INT", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL"];
+  private static readonly ID_PATTERNS = ["id", "year", "decade", "version", "code"];
+
+  private _classifyColumn(name: string, sqlType: string): ColumnInfo {
+    const isNumeric = BreakdownDatabase.NUMERIC_TYPES.some((t) => sqlType.includes(t));
+    const lowerName = name.toLowerCase();
+    const isIdLike = BreakdownDatabase.ID_PATTERNS.some((p) => lowerName.includes(p));
+    return { name, type: isNumeric && !isIdLike ? "REAL" : "TEXT" };
+  }
+
+  private _buildAutoJoin(tableNames: string[]): { sql: string; columns: ColumnInfo[] } {
+    interface FKRelation {
+      fromTable: string;
+      toTable: string;
+      pairs: { from: string; to: string }[];
+    }
+
+    const relations: FKRelation[] = [];
+    for (const table of tableNames) {
+      const fkResult: ExecResult[] = this.db.exec(`PRAGMA foreign_key_list("${table}")`);
+      if (fkResult.length === 0) continue;
+
+      const byId = new Map<number, FKRelation>();
+      for (const row of fkResult[0].values) {
+        const id = row[0] as number;
+        const toTable = String(row[2]);
+        const fromCol = String(row[3]);
+        let toCol = String(row[4] ?? "");
+
+        if (!toCol) {
+          const pkResult: ExecResult[] = this.db.exec(`PRAGMA table_info("${toTable}")`);
+          if (pkResult.length > 0) {
+            const pkRow = pkResult[0].values.find((r) => (r[5] as number) > 0);
+            if (pkRow) toCol = String(pkRow[1]);
+          }
+        }
+
+        if (!byId.has(id)) {
+          byId.set(id, { fromTable: table, toTable, pairs: [] });
+        }
+        byId.get(id)!.pairs.push({ from: fromCol, to: toCol });
+      }
+
+      for (const rel of byId.values()) {
+        if (rel.fromTable === rel.toTable) continue;
+        relations.push(rel);
+      }
+    }
+
+    // No FKs — fall back to the largest table
+    if (relations.length === 0) {
+      let largest = tableNames[0];
+      let maxRows = 0;
+      for (const t of tableNames) {
+        const count = (this.db.exec(`SELECT COUNT(*) FROM "${t}"`)[0]?.values[0][0] as number) || 0;
+        if (count > maxRows) { maxRows = count; largest = t; }
+      }
+      const pragma: ExecResult[] = this.db.exec(`PRAGMA table_info("${largest}")`);
+      const cols = pragma.length > 0
+        ? pragma[0].values.map((r: (string | number | null)[]) =>
+            this._classifyColumn(String(r[1]), String(r[2]).toUpperCase()))
+        : [];
+      return { sql: `SELECT * FROM "${largest}"`, columns: cols };
+    }
+
+    // Find fact table: most tables reachable via outgoing FKs
+    let factTable = tableNames[0];
+    let maxReach = 0;
+    for (const table of tableNames) {
+      const visited = new Set<string>();
+      const queue = [table];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        for (const rel of relations) {
+          if (rel.fromTable === current && !visited.has(rel.toTable)) {
+            visited.add(rel.toTable);
+            queue.push(rel.toTable);
+          }
+        }
+      }
+      if (visited.size > maxReach) {
+        maxReach = visited.size;
+        factTable = table;
+      } else if (visited.size === maxReach && visited.size > 0) {
+        const countA = (this.db.exec(`SELECT COUNT(*) FROM "${table}"`)[0]?.values[0][0] as number) || 0;
+        const countB = (this.db.exec(`SELECT COUNT(*) FROM "${factTable}"`)[0]?.values[0][0] as number) || 0;
+        if (countA > countB) factTable = table;
+      }
+    }
+
+    // BFS from fact table to build JOINs
+    const joined = new Set([factTable]);
+    const joinClauses: string[] = [];
+    const fkCols = new Set<string>();
+    const bfsQueue = [factTable];
+
+    while (bfsQueue.length > 0) {
+      const current = bfsQueue.shift()!;
+      for (const rel of relations) {
+        if (rel.fromTable === current && !joined.has(rel.toTable)) {
+          joined.add(rel.toTable);
+          const cond = rel.pairs
+            .map((p) => `"${rel.fromTable}"."${p.from}" = "${rel.toTable}"."${p.to}"`)
+            .join(" AND ");
+          joinClauses.push(`LEFT JOIN "${rel.toTable}" ON ${cond}`);
+          for (const p of rel.pairs) {
+            fkCols.add(`${rel.fromTable}.${p.from}`);
+            fkCols.add(`${rel.toTable}.${p.to}`);
+          }
+          bfsQueue.push(rel.toTable);
+        }
+      }
+    }
+
+    // Collect non-PK, non-FK columns from each joined table
+    interface ColEntry { table: string; name: string; sqlType: string }
+    const tableColMap = new Map<string, ColEntry[]>();
+    const nameCount = new Map<string, number>();
+
+    for (const table of joined) {
+      const pragma: ExecResult[] = this.db.exec(`PRAGMA table_info("${table}")`);
+      if (pragma.length === 0) continue;
+      const entries: ColEntry[] = [];
+      for (const row of pragma[0].values) {
+        const colName = String(row[1]);
+        const sqlType = String(row[2]).toUpperCase();
+        const isPK = (row[5] as number) > 0;
+        const isFK = fkCols.has(`${table}.${colName}`);
+        if (isPK || isFK) continue;
+        entries.push({ table, name: colName, sqlType });
+        nameCount.set(colName, (nameCount.get(colName) || 0) + 1);
+      }
+      tableColMap.set(table, entries);
+    }
+
+    // Build SELECT with aliases for duplicate column names
+    const selectParts: string[] = [];
+    const resultColumns: ColumnInfo[] = [];
+
+    for (const table of joined) {
+      const entries = tableColMap.get(table) || [];
+      const singleCol = entries.length === 1;
+      for (const entry of entries) {
+        let alias: string;
+        if ((nameCount.get(entry.name) || 0) > 1) {
+          alias = singleCol ? table : `${table}_${entry.name}`;
+        } else {
+          alias = entry.name;
+        }
+        selectParts.push(`"${table}"."${entry.name}" AS "${alias}"`);
+        resultColumns.push(this._classifyColumn(alias, entry.sqlType));
+      }
+    }
+
+    if (selectParts.length === 0) {
+      const cols = tableNames.map(() => "*").join(", ");
+      return { sql: `SELECT ${cols} FROM "${factTable}" ${joinClauses.join(" ")}`, columns: [] };
+    }
+
+    return {
+      sql: `SELECT ${selectParts.join(", ")} FROM "${factTable}" ${joinClauses.join(" ")}`,
+      columns: resultColumns,
+    };
+  }
+
+  async loadSqliteFile(buffer: ArrayBuffer, tableName?: string) {
+    const SQL = await getSqlJs();
+    this.db = new SQL.Database(new Uint8Array(buffer));
+
+    const tableNames = this.getTableNames();
+    if (tableNames.length === 0) throw new Error("No tables found in database");
+
+    this.db.run("DROP VIEW IF EXISTS data");
+    this.db.run("DROP TABLE IF EXISTS data");
+
+    let columns: ColumnInfo[];
+
+    if (tableName) {
+      const viewSql = `SELECT * FROM "${tableName}"`;
+      this.db.run(`CREATE VIEW data AS ${viewSql}`);
+      this._viewSql = viewSql;
+      const pragma: ExecResult[] = this.db.exec(`PRAGMA table_info("${tableName}")`);
+      columns = pragma.length > 0
+        ? pragma[0].values.map((r: (string | number | null)[]) =>
+            this._classifyColumn(String(r[1]), String(r[2]).toUpperCase()))
+        : [];
+    } else if (tableNames.length === 1) {
+      const viewSql = `SELECT * FROM "${tableNames[0]}"`;
+      this.db.run(`CREATE VIEW data AS ${viewSql}`);
+      this._viewSql = viewSql;
+      const pragma: ExecResult[] = this.db.exec(`PRAGMA table_info("${tableNames[0]}")`);
+      columns = pragma.length > 0
+        ? pragma[0].values.map((r: (string | number | null)[]) =>
+            this._classifyColumn(String(r[1]), String(r[2]).toUpperCase()))
+        : [];
+    } else {
+      const result = this._buildAutoJoin(tableNames);
+      this.db.run(`CREATE VIEW data AS ${result.sql}`);
+      this._viewSql = result.sql;
+      columns = result.columns;
+    }
+
+    const dimensions = columns.filter((c) => c.type === "TEXT").map((c) => c.name);
+    const measures = columns.filter((c) => c.type === "REAL").map((c) => c.name);
+    measures.push("count");
+
+    const AVG_PATTERNS = ["rating", "score", "rate", "avg", "average", "percent", "pct"];
+    const measureAgg: Record<string, "SUM" | "AVG"> = {};
+    for (const m of measures) {
+      const lower = m.toLowerCase();
+      measureAgg[m] = AVG_PATTERNS.some((p) => lower.includes(p)) ? "AVG" : "SUM";
+    }
+    measureAgg["count"] = "SUM";
+
+    const SAMPLE_SIZE = 200;
+    const IMAGE_PATTERNS = ["poster", "image", "img", "photo", "thumbnail", "thumb", "avatar", "logo", "icon"];
+    const urlColumns: Record<string, "image" | "link"> = {};
+    for (const col of columns) {
+      if (col.type !== "TEXT") continue;
+      const sampleResult: ExecResult[] = this.db.exec(
+        `SELECT "${col.name}" FROM data WHERE "${col.name}" IS NOT NULL AND "${col.name}" != '' LIMIT ${SAMPLE_SIZE}`
+      );
+      if (sampleResult.length > 0) {
+        const hasUrl = sampleResult[0].values.some(
+          (r: (string | number | null)[]) => {
+            const v = String(r[0] || "");
+            return v.startsWith("http://") || v.startsWith("https://");
+          }
+        );
+        if (hasUrl) {
+          const lower = col.name.toLowerCase();
+          urlColumns[col.name] = IMAGE_PATTERNS.some((p) => lower.includes(p)) ? "image" : "link";
+        }
+      }
+    }
+
+    const transforms: Transform[] = [];
+    const urlColSet = new Set(Object.keys(urlColumns));
+    if (urlColSet.size > 0) {
+      transforms.push({
+        type: "detect",
+        description: `URL columns detected: ${[...urlColSet].map((c) => `${c} (${urlColumns[c]})`).join(", ")}`,
+        columns: [...urlColSet],
+      });
+    }
+
+    const excludedDims = new Set(urlColSet);
+    const totalRows = (this.db.exec("SELECT COUNT(*) FROM data")[0]?.values[0][0] as number) || 0;
+    if (totalRows > 0 && dimensions.length > 0) {
+      const countSql = dimensions.map((d) => `COUNT(DISTINCT "${d}") as "${d}"`).join(", ");
+      const countResult: ExecResult[] = this.db.exec(`SELECT ${countSql} FROM data`);
+      if (countResult.length > 0) {
+        const row = countResult[0];
+        const rowLevelExcluded: string[] = [];
+        row.columns.forEach((col: string, i: number) => {
+          const distinct = row.values[0][i] as number;
+          if (distinct > totalRows * 0.8) {
+            excludedDims.add(col);
+            rowLevelExcluded.push(col);
+          }
+        });
+        if (rowLevelExcluded.length > 0) {
+          transforms.push({
+            type: "exclude",
+            description: `Excluded as row-level data (>80% unique): ${rowLevelExcluded.join(", ")}`,
+            columns: rowLevelExcluded,
+          });
+        }
+      }
+    }
+
+    const finalDimensions = dimensions.filter((d) => !excludedDims.has(d));
+
+    this._meta = {
+      dimensions: finalDimensions,
+      measures,
+      measureAgg,
+      columns,
+      multiValueColumns: new Set(),
+      urlColumns,
+      transforms,
+    };
+  }
+
+  getTableNames(): string[] {
+    if (!this.db) return [];
+    const result: ExecResult[] = this.db.exec(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != '_settings' ORDER BY name"
+    );
+    if (result.length === 0) return [];
+    return result[0].values.map((r: (string | number | null)[]) => String(r[0]));
+  }
+
   async loadCSV(rows: Record<string, string>[]) {
     if (rows.length === 0) return;
+    this._viewSql = null;
 
     const SQL = await getSqlJs();
     this.db = new SQL.Database();
@@ -98,7 +407,8 @@ export class BreakdownDatabase {
         !lowerName.includes("id") &&
         !lowerName.includes("year") &&
         !lowerName.includes("decade") &&
-        !lowerName.includes("version")
+        !lowerName.includes("version") &&
+        !lowerName.includes("code")
       ) {
         return { name: h, type: "REAL" as const };
       }
