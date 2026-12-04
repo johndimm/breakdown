@@ -13,6 +13,7 @@ interface BannerProps {
   onOpenSettings: () => void;
   hasData: boolean;
   page: "import" | "settings" | "explore";
+  hideImport?: boolean;
 }
 
 export default function Banner({
@@ -28,6 +29,7 @@ export default function Banner({
   onOpenSettings,
   hasData,
   page,
+  hideImport,
 }: BannerProps) {
   function handleKeyPress(e: React.KeyboardEvent) {
     if (e.key === "Enter") onSearch();
@@ -79,13 +81,15 @@ export default function Banner({
             Schema
           </a>
         )}
-        <a
-          href="#"
-          className={`nav-link ${page === "import" ? "nav-active" : ""}`}
-          onClick={(e) => { e.preventDefault(); onGoHome(); }}
-        >
-          Open
-        </a>
+        {!hideImport && (
+          <a
+            href="#"
+            className={`nav-link ${page === "import" ? "nav-active" : ""}`}
+            onClick={(e) => { e.preventDefault(); onGoHome(); }}
+          >
+            Open
+          </a>
+        )}
       </div>
     </div>
   );

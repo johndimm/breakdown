@@ -31,11 +31,13 @@ const SAMPLE_DATASETS = [
 interface BreakdownProps {
   csvUrl?: string;
   directCsvUrl?: string;
+  directDbUrl?: string;
   title?: string;
   viewSql?: string;
+  hideImport?: boolean;
 }
 
-export default function Breakdown({ csvUrl, directCsvUrl, title, viewSql }: BreakdownProps) {
+export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title, viewSql, hideImport }: BreakdownProps) {
   const dbRef = useRef<BreakdownDatabase>(new BreakdownDatabase());
   const [meta, setMeta] = useState<DatasetMeta | null>(null);
   const [loading, setLoading] = useState(false);
@@ -340,6 +342,22 @@ export default function Breakdown({ csvUrl, directCsvUrl, title, viewSql }: Brea
     []
   );
 
+  // Fetch SQLite database from URL
+  useEffect(() => {
+    if (!directDbUrl) return;
+    setLoading(true);
+    fetch(directDbUrl)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.arrayBuffer();
+      })
+      .then((buffer) => loadSqlite(buffer))
+      .catch((err) => {
+        setError(`Failed to fetch database: ${err.message}`);
+        setLoading(false);
+      });
+  }, [directDbUrl, loadSqlite]);
+
   function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -434,6 +452,7 @@ export default function Breakdown({ csvUrl, directCsvUrl, title, viewSql }: Brea
       onOpenSettings={() => { setShowSettings(true); setShowImport(false); }}
       hasData={!!meta}
       page={page}
+      hideImport={hideImport}
     />
   );
 
