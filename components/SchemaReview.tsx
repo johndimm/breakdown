@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import React, { useState, useMemo } from "react";
 import { BreakdownDatabase, DatasetMeta, ColumnInfo, Transform } from "@/lib/database";
 
 function formatSql(sql: string): string {
@@ -237,7 +237,9 @@ export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, 
     if (agg === "AVG") {
       return val.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
     }
-    return Math.round(val).toLocaleString();
+    return val % 1 === 0
+      ? val.toLocaleString()
+      : val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
   return (
@@ -253,6 +255,22 @@ export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, 
             How the data was assembled from the database:
           </p>
           <pre className="schema-sql">{formatSql(db.viewSql)}</pre>
+          <button
+            className="download-csv-btn"
+            onClick={() => {
+              const csv = db.exportViewCsv();
+              if (!csv) return;
+              const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = "view.csv";
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+          >
+            Download CSV
+          </button>
         </div>
       )}
 

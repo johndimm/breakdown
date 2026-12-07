@@ -8,7 +8,9 @@ function formatNumber(num: number | null, isAvg?: boolean): string {
   if (isAvg) {
     return num.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   }
-  return Math.round(num).toLocaleString();
+  return num % 1 === 0
+    ? num.toLocaleString()
+    : num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 interface ReportProps {

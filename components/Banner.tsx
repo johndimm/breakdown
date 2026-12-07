@@ -1,5 +1,7 @@
 "use client";
 
+import React from "react";
+
 interface BannerProps {
   title: string;
   description: string;

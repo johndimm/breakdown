@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import Papa from "papaparse";
 import { BreakdownDatabase, DatasetMeta } from "@/lib/database";
 import Banner from "./Banner";
@@ -37,11 +37,12 @@ interface BreakdownProps {
   hideImport?: boolean;
 }
 
-export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title, viewSql, hideImport }: BreakdownProps) {
+export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: initialTitle, viewSql, hideImport }: BreakdownProps) {
   const dbRef = useRef<BreakdownDatabase>(new BreakdownDatabase());
   const [meta, setMeta] = useState<DatasetMeta | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [title, setTitle] = useState(initialTitle);
 
   const [groupBy, setGroupBy] = useState("");
   const [filters, setFilters] = useState<Record<string, string>>({});
@@ -161,6 +162,7 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title, vi
         setDimValues({});
         setActiveSearch("");
         setSearchText("");
+        setShowImport(false);
         setShowSettings(false);
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : "Unknown error";
@@ -331,6 +333,7 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title, vi
         setDimValues({});
         setActiveSearch("");
         setSearchText("");
+        setShowImport(false);
         setShowSettings(false);
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : "Unknown error";
@@ -361,6 +364,8 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title, vi
   function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
+    const nameWithoutExt = file.name.replace(/\.[^.]+$/, "");
+    setTitle(nameWithoutExt);
     const ext = file.name.split(".").pop()?.toLowerCase();
     if (ext === "db" || ext === "sqlite" || ext === "sqlite3") {
       const reader = new FileReader();

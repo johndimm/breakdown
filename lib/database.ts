@@ -359,15 +359,131 @@ export class BreakdownDatabase {
 
     const finalDimensions = dimensions.filter((d) => !excludedDims.has(d));
 
-    this._meta = {
-      dimensions: finalDimensions,
-      measures,
-      measureAgg,
-      columns,
-      multiValueColumns: new Set(),
-      urlColumns,
-      transforms,
-    };
+    // Detect multi-value dimension columns from sampled data (check all TEXT columns, not just non-excluded)
+    const MULTI_SAMPLE = 200;
+    const multiValueColumns = new Set<string>();
+    for (const dim of dimensions) {
+      const sampleResult: ExecResult[] = this.db.exec(
+        `SELECT "${dim}" FROM data WHERE "${dim}" IS NOT NULL AND "${dim}" != '' LIMIT ${MULTI_SAMPLE}`
+      );
+      if (sampleResult.length === 0) continue;
+      let hitCount = 0;
+      const vals = sampleResult[0].values;
+      for (const r of vals) {
+        if (String(r[0] || "").includes(", ")) hitCount++;
+      }
+      const hitRatio = hitCount / vals.length;
+      if (hitRatio <= 0.1) continue;
+
+      // Skip free-text columns: if average part length is long, it's prose, not a list
+      let totalPartLen = 0;
+      let partCount = 0;
+      for (const r of vals) {
+        const val = String(r[0] || "");
+        if (val.includes(", ")) {
+          const parts = val.split(", ");
+          for (const p of parts) { totalPartLen += p.trim().length; partCount++; }
+        }
+      }
+      const avgPartLen = partCount > 0 ? totalPartLen / partCount : 0;
+      if (avgPartLen > 50) continue;
+
+      if (hitRatio <= 0.5) {
+        const checkResult: ExecResult[] = this.db.exec(
+          `SELECT "${dim}" FROM data WHERE "${dim}" IS NOT NULL AND "${dim}" != '' LIMIT 1000`
+        );
+        if (checkResult.length > 0) {
+          const standalone = new Set<string>();
+          const afterParts = new Set<string>();
+          for (const r of checkResult[0].values) {
+            const val = String(r[0] || "");
+            if (!val.includes(", ")) {
+              standalone.add(val);
+            } else {
+              const parts = val.split(", ");
+              for (let p = 1; p < parts.length; p++) afterParts.add(parts[p].trim());
+            }
+          }
+          let matchCount = 0;
+          for (const part of afterParts) {
+            if (standalone.has(part)) matchCount++;
+          }
+          const forwardRatio = afterParts.size > 0 ? matchCount / afterParts.size : 0;
+          const reverseRatio = standalone.size > 0 ? matchCount / standalone.size : 0;
+          if (forwardRatio < 0.2 && reverseRatio < 0.4) continue;
+        }
+      }
+
+      multiValueColumns.add(dim);
+    }
+
+    // If multi-value columns were found, rebuild the view to split them
+    if (multiValueColumns.size > 0 && this._viewSql) {
+      const origViewSql = this._viewSql;
+      this.db.run("DROP VIEW IF EXISTS data");
+
+      const selectParts: string[] = [];
+      const newColumns: ColumnInfo[] = [];
+      const newDimensions: string[] = [];
+
+      const newExcludedDims = new Set(excludedDims);
+      for (const col of columns) {
+        if (multiValueColumns.has(col.name)) {
+          const wasExcluded = excludedDims.has(col.name);
+          selectParts.push(
+            `CASE WHEN INSTR("${col.name}", ', ') > 0 THEN SUBSTR("${col.name}", 1, INSTR("${col.name}", ', ') - 1) ELSE "${col.name}" END AS "${col.name}"`
+          );
+          const etcName = `${col.name}_etc`;
+          selectParts.push(
+            `CASE WHEN INSTR("${col.name}", ', ') > 0 THEN SUBSTR("${col.name}", INSTR("${col.name}", ', ') + 2) ELSE '' END AS "${etcName}"`
+          );
+          newColumns.push({ name: col.name, type: "TEXT" });
+          newColumns.push({ name: etcName, type: "TEXT" });
+          if (!wasExcluded) {
+            newDimensions.push(col.name);
+            newDimensions.push(etcName);
+          } else {
+            newExcludedDims.add(col.name);
+            newExcludedDims.add(etcName);
+          }
+          transforms.push({
+            type: "split",
+            description: `Split "${col.name}" into first value and "${etcName}" (remaining values)`,
+            columns: [col.name, etcName],
+          });
+        } else {
+          selectParts.push(`"${col.name}"`);
+          newColumns.push(col);
+          if (col.type === "TEXT" && !excludedDims.has(col.name) && finalDimensions.includes(col.name)) {
+            newDimensions.push(col.name);
+          }
+        }
+      }
+
+      const newViewSql = `SELECT ${selectParts.join(", ")} FROM (${origViewSql})`;
+      this.db.run(`CREATE VIEW data AS ${newViewSql}`);
+      this._viewSql = newViewSql;
+
+      this._meta = {
+        dimensions: newDimensions,
+        measures,
+        measureAgg,
+        columns: newColumns,
+        multiValueColumns,
+        urlColumns,
+        transforms,
+      };
+    } else {
+      this._meta = {
+        dimensions: finalDimensions,
+        measures,
+        measureAgg,
+        columns,
+        multiValueColumns: new Set(),
+        urlColumns,
+        transforms,
+      };
+    }
   }
 
   getTableNames(): string[] {
@@ -435,31 +551,45 @@ export class BreakdownDatabase {
         const val = rows[i][rawName] || "";
         if (val.includes(", ")) hitCount++;
       }
-      if (hitCount / SAMPLE_SIZE > 0.1) {
-        // Verify it's truly multi-value: parts after the comma should also appear
-        // as standalone values elsewhere. If "Action, Comedy" is multi-value,
-        // "Comedy" should appear on its own in other rows.
-        const standalone = new Set<string>();
-        const afterParts = new Set<string>();
-        const checkSize = Math.min(rows.length, 1000);
-        for (let i = 0; i < checkSize; i++) {
+      const hitRatio = hitCount / SAMPLE_SIZE;
+      if (hitRatio > 0.1) {
+        // Skip free-text columns: if average part length is long, it's prose, not a list
+        let csvTotalPartLen = 0;
+        let csvPartCount = 0;
+        for (let i = 0; i < SAMPLE_SIZE; i++) {
           const val = rows[i][rawName] || "";
-          if (!val.includes(", ")) {
-            standalone.add(val);
-          } else {
+          if (val.includes(", ")) {
             const parts = val.split(", ");
-            for (let p = 1; p < parts.length; p++) {
-              afterParts.add(parts[p].trim());
-            }
+            for (const p of parts) { csvTotalPartLen += p.trim().length; csvPartCount++; }
           }
         }
-        let matchCount = 0;
-        for (const part of afterParts) {
-          if (standalone.has(part)) matchCount++;
+        const csvAvgPartLen = csvPartCount > 0 ? csvTotalPartLen / csvPartCount : 0;
+        if (csvAvgPartLen > 50) continue;
+
+        // Only run the standalone validation for borderline cases.
+        if (hitRatio <= 0.5) {
+          const standalone = new Set<string>();
+          const afterParts = new Set<string>();
+          const checkSize = Math.min(rows.length, 1000);
+          for (let i = 0; i < checkSize; i++) {
+            const val = rows[i][rawName] || "";
+            if (!val.includes(", ")) {
+              standalone.add(val);
+            } else {
+              const parts = val.split(", ");
+              for (let p = 1; p < parts.length; p++) {
+                afterParts.add(parts[p].trim());
+              }
+            }
+          }
+          let matchCount = 0;
+          for (const part of afterParts) {
+            if (standalone.has(part)) matchCount++;
+          }
+          const forwardRatio = afterParts.size > 0 ? matchCount / afterParts.size : 0;
+          const reverseRatio = standalone.size > 0 ? matchCount / standalone.size : 0;
+          if (forwardRatio < 0.2 && reverseRatio < 0.4) continue;
         }
-        const forwardRatio = afterParts.size > 0 ? matchCount / afterParts.size : 0;
-        const reverseRatio = standalone.size > 0 ? matchCount / standalone.size : 0;
-        if (forwardRatio < 0.2 && reverseRatio < 0.4) continue;
 
         multiValueRaw.add(rawName);
         multiValueClean.add(dim);
@@ -663,7 +793,7 @@ export class BreakdownDatabase {
     dimensions: string[],
     whereClause: string
   ): Record<string, number> {
-    if (!this.db) return {};
+    if (!this.db || dimensions.length === 0) return {};
 
     const selects = dimensions
       .map((d) => `COUNT(DISTINCT "${d}") as "${d}"`)
@@ -824,6 +954,24 @@ export class BreakdownDatabase {
       });
       return obj;
     });
+  }
+
+  exportViewCsv(): string {
+    if (!this.db) return "";
+    const result: ExecResult[] = this.db.exec("SELECT * FROM data");
+    if (result.length === 0) return "";
+    const cols = result[0].columns;
+    const lines: string[] = [cols.map((c) => `"${c.replace(/"/g, '""')}"`).join(",")];
+    for (const row of result[0].values) {
+      lines.push(
+        row.map((v) => {
+          if (v == null) return "";
+          if (typeof v === "number") return String(v);
+          return `"${String(v).replace(/"/g, '""')}"`;
+        }).join(",")
+      );
+    }
+    return lines.join("\n");
   }
 
   saveSettings(settings: { name: string; role: string; agg: string }[], barMeasure: string = "count") {

@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "cp node_modules/sql.js/dist/sql-wasm.wasm public/sql-wasm.wasm && next build",
     "start": "next start",
-    "postinstall": "mkdir -p public && cp node_modules/sql.js/dist/sql-wasm.wasm public/sql-wasm.wasm"
+    "postinstall": "mkdir -p public && cp node_modules/sql.js/dist/sql-wasm.wasm public/sql-wasm.wasm",
+    "build:datasette": "esbuild datasette-entry.tsx --bundle --global-name=BreakdownApp --outfile=../datasette-breakdown/datasette_breakdown/static/breakdown.js --sourcemap --minify"
   },
   "dependencies": {
     "mysql2": "^3.25.0",
@@ -21,6 +22,7 @@
     "@types/papaparse": "^5.3.15",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.7.0"
   }
 }
