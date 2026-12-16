@@ -40,7 +40,7 @@ interface BreakdownProps {
 export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: initialTitle, viewSql, hideImport }: BreakdownProps) {
   const dbRef = useRef<BreakdownDatabase>(new BreakdownDatabase());
   const [meta, setMeta] = useState<DatasetMeta | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(!!(csvUrl || directCsvUrl || directDbUrl));
   const [error, setError] = useState<string | null>(null);
   const [title, setTitle] = useState(initialTitle);
 
