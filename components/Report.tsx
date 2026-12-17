@@ -1,12 +1,14 @@
 "use client";
 
 import React, { useEffect, useState, useMemo, useRef } from "react";
-import { BreakdownDatabase } from "@/lib/database";
+import { BreakdownDatabase, Filters } from "@/lib/database";
 
 function formatNumber(num: number | null, isAvg?: boolean): string {
-  if (num == null) return "0";
+  if (num == null || !isFinite(num)) return "";
+  const a = Math.abs(num);
   if (isAvg) {
-    return num.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    const digits = a === 0 ? 1 : a < 1 ? 3 : a < 10 ? 2 : a < 1000 ? 1 : 0;
+    return num.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
   }
   return num % 1 === 0
     ? num.toLocaleString()
@@ -19,7 +21,10 @@ interface ReportProps {
   measures: string[];
   aggregates: string[];
   measureAgg: Record<string, "SUM" | "AVG">;
-  whereClause: string;
+  filters: Filters;
+  search: string;
+  ordinal: boolean;
+  labels: Record<string, string>;
   urlColumns: Record<string, "image" | "link">;
   barMeasure: string;
   onAddFilter: (dim: string, value: string) => void;
@@ -40,32 +45,52 @@ export default function Report({
   measures,
   aggregates,
   measureAgg,
-  whereClause,
+  filters,
+  search,
+  ordinal,
+  labels,
   urlColumns,
   barMeasure,
   onAddFilter,
   onDimValuesUpdated,
 }: ReportProps) {
-  const [orderBy, setOrderBy] = useState("count");
-  const [sortDir, setSortDir] = useState<"ASC" | "DESC">("DESC");
+  const [orderBy, setOrderBy] = useState(ordinal ? "1" : "count");
+  const [sortDir, setSortDir] = useState<"ASC" | "DESC">(ordinal ? "ASC" : "DESC");
+
+  // Ordered dimensions (years, ranges) read best in their natural order.
+  const prevGroupBy = useRef(groupBy);
+  useEffect(() => {
+    if (prevGroupBy.current === groupBy) return;
+    prevGroupBy.current = groupBy;
+    setOrderBy(ordinal ? "1" : "count");
+    setSortDir(ordinal ? "ASC" : "DESC");
+  }, [groupBy, ordinal]);
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [detailRows, setDetailRows] = useState<Record<string, string | number>[]>([]);
   const [detailHeader, setDetailHeader] = useState<string[]>([]);
 
   const lines = useMemo(() => {
-    return db.breakdown(groupBy, aggregates, whereClause, orderBy, sortDir);
-  }, [db, groupBy, aggregates, whereClause, orderBy, sortDir]);
+    const o = prevGroupBy.current === groupBy ? orderBy : ordinal ? "1" : "count";
+    const d = prevGroupBy.current === groupBy ? sortDir : ordinal ? "ASC" : "DESC";
+    return db.breakdown(groupBy, aggregates, filters, search, o, d);
+  }, [db, groupBy, aggregates, filters, search, orderBy, sortDir, ordinal]);
+
+  const totals = useMemo(
+    () => db.totals(aggregates, filters, search, groupBy),
+    [db, aggregates, filters, search, groupBy]
+  );
+  const filterKey = JSON.stringify(filters) + "|" + search;
 
   const prevQueryKey = useRef("");
   useEffect(() => {
-    const key = `${groupBy}|${whereClause}|${orderBy}|${sortDir}`;
+    const key = `${groupBy}|${filterKey}|${orderBy}|${sortDir}`;
     if (key !== prevQueryKey.current) {
       prevQueryKey.current = key;
       setExpandedRow(null);
       const dimVals = lines.map((r) => String(r[groupBy]));
       onDimValuesUpdated(groupBy, dimVals);
     }
-  }, [groupBy, whereClause, orderBy, sortDir, lines, onDimValuesUpdated]);
+  }, [groupBy, filterKey, orderBy, sortDir, lines, onDimValuesUpdated]);
 
   function toggleDetail(value: string, e: React.MouseEvent) {
     e.stopPropagation();
@@ -73,9 +98,7 @@ export default function Report({
       setExpandedRow(null);
       return;
     }
-    const filterClause = `"${groupBy}" = '${value.replace(/'/g, "''")}'`;
-    const fullWhere = whereClause ? `${whereClause} AND ${filterClause}` : filterClause;
-    const result = db.getDetail(fullWhere, "", "ASC", 100);
+    const result = db.getDetail({ ...filters, [groupBy]: value }, search, "", "ASC", 100);
     setDetailHeader(result.header);
     setDetailRows(result.rows);
     setExpandedRow(value);
@@ -117,7 +140,7 @@ export default function Report({
               style={{ minWidth: 200 }}
               onClick={() => sortReport("1")}
             >
-              {groupBy.replace(/_/g, " ")}{" "}
+              {(labels[groupBy] || groupBy).replace(/_/g, " ")}{" "}
               {(orderBy === "1" || orderBy === groupBy) &&
                 (sortDir === "ASC" ? upArrow : downArrow)}
             </th>
@@ -128,7 +151,8 @@ export default function Report({
                 className="report-heading"
                 onClick={() => sortReport(m)}
               >
-                {m.replace(/_/g, " ")}{" "}
+                {(labels[m] || m).replace(/_/g, " ")}
+                {measureAgg[m] === "AVG" ? <span className="agg-hint"> avg</span> : null}{" "}
                 {orderBy === m && (sortDir === "ASC" ? upArrow : downArrow)}
               </th>
             ))}
@@ -161,7 +185,7 @@ export default function Report({
                     onAddFilter(groupBy, rowValue)
                   }
                 >
-                  <td>{rowValue}</td>
+                  <td>{rowValue === "" ? <span className="blank-value">(blank)</span> : rowValue}</td>
                   <td className="bar-holder">
                     <div className="bar-container">
                       <div style={{ width: `${pcMaxNeg}%` }}>
@@ -184,7 +208,7 @@ export default function Report({
                       className={`measure-cell${m === "count" ? " count-cell" : ""}`}
                       onClick={m === "count" ? (e) => toggleDetail(rowValue, e) : undefined}
                     >
-                      {formatNumber(Number(row[m]), measureAgg[m] === "AVG")}
+                      {row[m] === "" || row[m] == null ? "" : formatNumber(Number(row[m]), measureAgg[m] === "AVG")}
                     </td>
                   ))}
                 </tr>
@@ -222,11 +246,7 @@ export default function Report({
             <td style={{ textAlign: "right" }}>Totals:</td>
             {measures.map((m, i) => {
               const isAvg = measureAgg[m] === "AVG";
-              const val = minmax[m]
-                ? isAvg
-                  ? minmax[m].total / lines.length
-                  : minmax[m].total
-                : 0;
+              const val = totals[m] ?? null;
               return (
                 <td key={i} className="measure-cell">
                   {formatNumber(val, isAvg)}

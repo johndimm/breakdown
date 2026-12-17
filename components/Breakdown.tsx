@@ -2,7 +2,8 @@
 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import Papa from "papaparse";
-import { BreakdownDatabase, DatasetMeta } from "@/lib/database";
+import { parseSQLite, setWasmUrl, detectFormat } from "dataset-reader";
+import { BreakdownDatabase, DatasetMeta, Filters, ETC, baseOf, getWasmUrl } from "@/lib/database";
 import Banner from "./Banner";
 import Dimension from "./Dimension";
 import Report from "./Report";
@@ -10,8 +11,29 @@ import Detail from "./Detail";
 import SchemaReview from "./SchemaReview";
 import Footer from "./Footer";
 
-const MAX_DIMENSION_CARDINALITY = 1000;
-const MAX_MULTIVALUE_CARDINALITY = 50;
+// Dimensions with more distinct values than this are hidden until the
+// selection narrows them down.
+const MAX_DIMENSION_CARDINALITY = 500;
+
+function isVisible(meta: DatasetMeta, dim: string, counts: Record<string, number>, filters: Filters, groupBy: string) {
+  if (filters[dim] != null) return true;
+  if (dim.endsWith(ETC) && meta.multiValueColumns.has(baseOf(dim))) {
+    if (filters[baseOf(dim)] == null) return false;
+  }
+  const c = counts[dim] || 0;
+  if (c > MAX_DIMENSION_CARDINALITY) return false;
+  // A dimension with a single value has nothing to break down.
+  if (c <= 1 && dim !== groupBy) return false;
+  return true;
+}
+
+function bestGroupBy(meta: DatasetMeta, counts: Record<string, number>, filters: Filters, exclude?: string) {
+  return (
+    meta.dimensions.find(
+      (d) => d !== exclude && filters[d] == null && !d.endsWith(ETC) && (counts[d] || 0) > 1 && (counts[d] || 0) <= MAX_DIMENSION_CARDINALITY
+    ) || ""
+  );
+}
 
 const SAMPLE_DATASETS = [
   {
@@ -30,6 +52,7 @@ const SAMPLE_DATASETS = [
 
 interface BreakdownProps {
   csvUrl?: string;
+  imageBaseUrl?: string;
   directCsvUrl?: string;
   directDbUrl?: string;
   title?: string;
@@ -37,7 +60,7 @@ interface BreakdownProps {
   hideImport?: boolean;
 }
 
-export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: initialTitle, viewSql, hideImport }: BreakdownProps) {
+export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDbUrl, title: initialTitle, viewSql, hideImport }: BreakdownProps) {
   const dbRef = useRef<BreakdownDatabase>(new BreakdownDatabase());
   const [meta, setMeta] = useState<DatasetMeta | null>(null);
   const [loading, setLoading] = useState(!!(csvUrl || directCsvUrl || directDbUrl));
@@ -45,7 +68,7 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
   const [title, setTitle] = useState(initialTitle);
 
   const [groupBy, setGroupBy] = useState("");
-  const [filters, setFilters] = useState<Record<string, string>>({});
+  const [filters, setFilters] = useState<Filters>({});
   const [lastFilter, setLastFilter] = useState<string | null>(null);
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [dimValues, setDimValues] = useState<Record<string, string[]>>({});
@@ -70,31 +93,37 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
     query: "",
   });
 
-  const searchClause = useCallback(() => {
-    if (!activeSearch || !meta) return "";
-    const escaped = activeSearch.replace(/'/g, "''");
-    const textCols = meta.columns.filter((c) => c.type === "TEXT");
-    const likeParts = textCols.map((c) => `"${c.name}" LIKE '%${escaped}%'`);
-    return likeParts.length > 0 ? `(${likeParts.join(" OR ")})` : "";
-  }, [activeSearch, meta]);
-
-  const buildWhereClause = useCallback(() => {
-    const parts: string[] = [];
-    for (const [dim, val] of Object.entries(filters)) {
-      parts.push(`"${dim}" = '${val.replace(/'/g, "''")}'`);
-    }
-    const sc = searchClause();
-    if (sc) parts.push(sc);
-    return parts.join(" AND ");
-  }, [filters, searchClause]);
-
   const refreshCounts = useCallback(
     (dimensions: string[]) => {
-      const where = buildWhereClause();
-      const newCounts = dbRef.current.queryCounts(dimensions, where);
+      const newCounts = dbRef.current.queryCounts(dimensions, filters, activeSearch);
       setCounts(newCounts);
+      return newCounts;
     },
-    [buildWhereClause]
+    [filters, activeSearch]
+  );
+
+  const resetForNewData = useCallback(() => {
+    const newMeta = dbRef.current.meta;
+    if (!newMeta) throw new Error("No data found");
+    const initialCounts = dbRef.current.queryCounts(newMeta.dimensions, {}, "");
+    setCounts(initialCounts);
+    setMeta(newMeta);
+    setGroupBy(bestGroupBy(newMeta, initialCounts, {}) || newMeta.dimensions[0] || "");
+    setFilters({});
+    setLastFilter(null);
+    setDimValues({});
+    setActiveSearch("");
+    setSearchText("");
+    setShowImport(false);
+    setShowSettings(false);
+  }, []);
+
+  const loadRows = useCallback(
+    async (rows: Record<string, string>[], sourceSql?: string) => {
+      await dbRef.current.loadRows(rows, { imageBaseUrl, viewSql: sourceSql });
+      resetForNewData();
+    },
+    [imageBaseUrl, resetForNewData]
   );
 
   const loadData = useCallback(
@@ -113,57 +142,7 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
           setLoading(false);
           return;
         }
-
-        await dbRef.current.loadCSV(parsed.data);
-        const newMeta = dbRef.current.meta;
-        if (!newMeta) {
-          setError("No data found in CSV");
-          setLoading(false);
-          return;
-        }
-
-        const initialCounts = dbRef.current.queryCounts(newMeta.dimensions, "");
-        const mv = newMeta.multiValueColumns;
-        const maxCard = (d: string) =>
-          mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
-        const dimSet = new Set(newMeta.dimensions.map((d) => d.toLowerCase()));
-        newMeta.dimensions = newMeta.dimensions.filter((d) => {
-          if ((initialCounts[d] || 0) <= 1) return false;
-          const lower = d.toLowerCase();
-          if (lower.endsWith("code") && dimSet.has(lower.slice(0, -4))) return false;
-          if (lower.endsWith("_code") && dimSet.has(lower.slice(0, -5))) return false;
-          return true;
-        });
-        const etcDims = newMeta.dimensions.filter((d) => d.endsWith("_etc"));
-        const mainDims = newMeta.dimensions.filter((d) => !d.endsWith("_etc"));
-        mainDims.sort((a, b) => {
-          const ca = initialCounts[a] || 0;
-          const cb = initialCounts[b] || 0;
-          const aVisible = ca <= maxCard(a);
-          const bVisible = cb <= maxCard(b);
-          if (aVisible !== bVisible) return aVisible ? -1 : 1;
-          return cb - ca;
-        });
-        const sorted: string[] = [];
-        for (const d of mainDims) {
-          sorted.push(d);
-          const etc = d + "_etc";
-          if (etcDims.includes(etc)) sorted.push(etc);
-        }
-        newMeta.dimensions = sorted;
-        setCounts(initialCounts);
-        setMeta(newMeta);
-        const firstVisible = newMeta.dimensions.find(
-          (d) => (initialCounts[d] || 0) <= maxCard(d)
-        ) || newMeta.dimensions[0] || "";
-        setGroupBy(firstVisible);
-        setFilters({});
-        setLastFilter(null);
-        setDimValues({});
-        setActiveSearch("");
-        setSearchText("");
-        setShowImport(false);
-        setShowSettings(false);
+        await loadRows(parsed.data);
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : "Unknown error";
         setError("Error loading data: " + message);
@@ -171,7 +150,25 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
         setLoading(false);
       }
     },
-    []
+    [loadRows]
+  );
+
+  const loadSqlite = useCallback(
+    async (buffer: ArrayBuffer, tableName?: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        setWasmUrl(new URL(getWasmUrl(), window.location.href).href);
+        const result = await parseSQLite(buffer, { table: tableName });
+        await loadRows(result.rows, result.sql);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "Unknown error";
+        setError("Error loading database: " + message);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [loadRows]
   );
 
   // Fetch CSV from URL (proxied for cross-origin, direct for same-origin)
@@ -180,77 +177,53 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
     if (!url) return;
     setLoading(true);
     const fetchUrl = directCsvUrl ? url : `/api/fetch-csv?url=${encodeURIComponent(url)}`;
+    const isSqlite = detectFormat(url) === "sqlite";
     fetch(fetchUrl)
-      .then((res) => {
+      .then((res): Promise<ArrayBuffer | string> => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.text();
+        return isSqlite ? res.arrayBuffer() : res.text();
       })
-      .then((text) => loadData(text).then(() => {
-        if (viewSql) dbRef.current.viewSql = viewSql;
-      }))
+      .then((body: ArrayBuffer | string) => {
+        if (isSqlite) return loadSqlite(body as ArrayBuffer);
+        return loadData(body as string).then(() => {
+          if (viewSql) dbRef.current.viewSql = viewSql;
+        });
+      })
       .catch((err) => {
-        setError(`Failed to fetch CSV: ${err.message}`);
+        setError(`Failed to fetch data: ${err.message}`);
         setLoading(false);
       });
-  }, [csvUrl, directCsvUrl, viewSql, loadData]);
+  }, [csvUrl, directCsvUrl, viewSql, loadData, loadSqlite]);
 
-  // Refresh counts when filters change, and fix groupBy if it's now too large
+  // Refresh counts when the selection changes, and move groupBy if it no longer makes sense.
   useEffect(() => {
     if (!meta) return;
-    refreshCounts(meta.dimensions);
-    const newCounts = dbRef.current.queryCounts(meta.dimensions, buildWhereClause());
-    const mv = meta.multiValueColumns;
-    const maxCard = (d: string) =>
-      mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
-    const isGroupByVisible =
-      (newCounts[groupBy] || 0) <= maxCard(groupBy) || filters[groupBy] != null;
-    if (!isGroupByVisible) {
-      const firstVisible = meta.dimensions.find(
-        (d) => !d.endsWith("_etc") && (newCounts[d] || 0) <= maxCard(d)
-      );
-      if (firstVisible) setGroupBy(firstVisible);
+    const newCounts = refreshCounts(meta.dimensions);
+    const c = newCounts[groupBy] || 0;
+    const ok = groupBy && (filters[groupBy] != null || (c > 1 && c <= MAX_DIMENSION_CARDINALITY));
+    if (!ok) {
+      const next = bestGroupBy(meta, newCounts, filters);
+      if (next && next !== groupBy) setGroupBy(next);
     }
-  }, [meta, filters, activeSearch, refreshCounts, groupBy, buildWhereClause]);
+  }, [meta, filters, activeSearch, refreshCounts, groupBy]);
 
   function addFilter(dim: string, value: string) {
+    const nextFilters = { ...filters, [dim]: value };
     if (!dimValues[dim] || !dimValues[dim].includes(value)) {
-      const otherParts: string[] = [];
-      for (const [d, v] of Object.entries(filters)) {
-        if (d !== dim) otherParts.push(`"${d}" = '${v.replace(/'/g, "''")}'`);
-      }
-      const sc = searchClause();
-      if (sc) otherParts.push(sc);
-      const whereWithout = otherParts.join(" AND ");
-      const vals = dbRef.current.getDistinctValues(dim, whereWithout);
+      const vals = dbRef.current.getDistinctValues(dim, { ...filters, [dim]: undefined as unknown as string }, activeSearch);
       setDimValues((prev) => ({ ...prev, [dim]: vals }));
     }
-    setFilters((prev) => ({ ...prev, [dim]: value }));
+    setFilters(nextFilters);
     setLastFilter(dim);
 
-    // If filtering on the current groupBy, switch to a more interesting dimension
+    // Selecting a value of the grouped dimension: move on to another dimension.
     if (dim === groupBy && meta) {
-      const etcDim = dim + "_etc";
-      const hasEtc = meta.dimensions.includes(etcDim);
-
-      const newFilter = `"${dim}" = '${value.replace(/'/g, "''")}'`;
-      const parts: string[] = [newFilter];
-      for (const [d, v] of Object.entries(filters)) {
-        if (d !== dim) parts.push(`"${d}" = '${v.replace(/'/g, "''")}'`);
-      }
-      const sc = searchClause();
-      if (sc) parts.push(sc);
-      const newWhere = parts.join(" AND ");
-      const newCounts = dbRef.current.queryCounts(meta.dimensions, newWhere);
-
-      if (hasEtc && (newCounts[etcDim] || 0) > 1) {
+      const newCounts = dbRef.current.queryCounts(meta.dimensions, nextFilters, activeSearch);
+      const etcDim = baseOf(dim) + ETC;
+      if (meta.multiValueColumns.has(baseOf(dim)) && nextFilters[etcDim] == null && (newCounts[etcDim] || 0) > 1) {
         setGroupBy(etcDim);
       } else {
-        const mv = meta.multiValueColumns;
-        const maxCard = (d: string) =>
-          mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
-        const best = meta.dimensions
-          .filter((d) => d !== dim && !d.endsWith("_etc") && (newCounts[d] || 0) > 1 && (newCounts[d] || 0) <= maxCard(d))
-          .sort((a, b) => (newCounts[b] || 0) - (newCounts[a] || 0))[0];
+        const best = bestGroupBy(meta, newCounts, nextFilters, dim);
         if (best) setGroupBy(best);
       }
     }
@@ -260,11 +233,11 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
     setFilters((prev) => {
       const next = { ...prev };
       delete next[dim];
-      const etcDim = dim + "_etc";
+      const etcDim = dim + ETC;
       if (next[etcDim] != null) delete next[etcDim];
       return next;
     });
-    if (lastFilter === dim || lastFilter === dim + "_etc") setLastFilter(null);
+    if (lastFilter === dim || lastFilter === dim + ETC) setLastFilter(null);
   }
 
   function slideDim(dim: string, currentValue: string, direction: number) {
@@ -288,62 +261,6 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
   function handleSearch() {
     setActiveSearch(searchText);
   }
-
-  const loadSqlite = useCallback(
-    async (buffer: ArrayBuffer, tableName?: string) => {
-      setLoading(true);
-      setError(null);
-      try {
-        await dbRef.current.loadSqliteFile(buffer, tableName);
-        const newMeta = dbRef.current.meta;
-        if (!newMeta) {
-          setError("No data found in database");
-          setLoading(false);
-          return;
-        }
-
-        const initialCounts = dbRef.current.queryCounts(newMeta.dimensions, "");
-        const mv = newMeta.multiValueColumns;
-        const maxCard = (d: string) =>
-          mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
-        const dimSet = new Set(newMeta.dimensions.map((d) => d.toLowerCase()));
-        newMeta.dimensions = newMeta.dimensions.filter((d) => {
-          if ((initialCounts[d] || 0) <= 1) return false;
-          const lower = d.toLowerCase();
-          if (lower.endsWith("code") && dimSet.has(lower.slice(0, -4))) return false;
-          if (lower.endsWith("_code") && dimSet.has(lower.slice(0, -5))) return false;
-          return true;
-        });
-        newMeta.dimensions.sort((a, b) => {
-          const ca = initialCounts[a] || 0;
-          const cb = initialCounts[b] || 0;
-          const aVisible = ca <= maxCard(a);
-          const bVisible = cb <= maxCard(b);
-          if (aVisible !== bVisible) return aVisible ? -1 : 1;
-          return cb - ca;
-        });
-        setCounts(initialCounts);
-        setMeta(newMeta);
-        const firstVisible = newMeta.dimensions.find(
-          (d) => (initialCounts[d] || 0) <= maxCard(d)
-        ) || newMeta.dimensions[0] || "";
-        setGroupBy(firstVisible);
-        setFilters({});
-        setLastFilter(null);
-        setDimValues({});
-        setActiveSearch("");
-        setSearchText("");
-        setShowImport(false);
-        setShowSettings(false);
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : "Unknown error";
-        setError("Error loading database: " + message);
-      } finally {
-        setLoading(false);
-      }
-    },
-    []
-  );
 
   // Fetch SQLite database from URL
   useEffect(() => {
@@ -421,14 +338,13 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
     }
   }
 
-  const whereClause = buildWhereClause();
   const aggregates = useMemo(
     () => meta?.measures.filter((m) => m !== "count") || [],
     [meta]
   );
   const pageTitle = title || "Breakdown";
   const description = meta
-    ? `${dbRef.current.getTotalRows("")} rows, ${meta.dimensions.length} dimensions, ${aggregates.length} measures`
+    ? `${dbRef.current.getTotalRows({}, "").toLocaleString()} rows, ${meta.dimensions.filter((d) => !d.endsWith(ETC)).length} dimensions, ${aggregates.length} measures`
     : "";
 
   function goHome() {
@@ -624,15 +540,10 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
           onConfirm={(newMeta, newBarMeasure) => {
             setMeta(newMeta);
             setBarMeasure(newBarMeasure);
-            const newCounts = dbRef.current.queryCounts(newMeta.dimensions, "");
+            const newCounts = dbRef.current.queryCounts(newMeta.dimensions, {}, "");
             setCounts(newCounts);
-            const mv = newMeta.multiValueColumns;
-            const maxCard = (d: string) =>
-              mv.has(d) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
-            const firstVisible = newMeta.dimensions.find(
-              (d) => (newCounts[d] || 0) <= maxCard(d)
-            ) || newMeta.dimensions[0] || "";
-            setGroupBy(firstVisible);
+            setFilters({});
+            setGroupBy(bestGroupBy(newMeta, newCounts, {}) || newMeta.dimensions[0] || "");
             setShowSettings(false);
           }}
         />
@@ -648,18 +559,12 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
       <div className="content">
         <div className="dimensions-div">
           {meta.dimensions
-            .filter((dim) => {
-              if (dim.endsWith("_etc")) {
-                const base = dim.slice(0, -4);
-                return filters[base] != null;
-              }
-              const limit = meta.multiValueColumns.has(dim) ? MAX_MULTIVALUE_CARDINALITY : MAX_DIMENSION_CARDINALITY;
-              return (counts[dim] || 0) <= limit || filters[dim] != null;
-            })
+            .filter((dim) => isVisible(meta, dim, counts, filters, groupBy))
             .map((dim) => (
             <Dimension
               key={dim}
               name={dim}
+              label={meta.labels[dim]}
               count={counts[dim] || 0}
               isGroupBy={dim === groupBy}
               selectedValue={filters[dim] ?? null}
@@ -682,14 +587,17 @@ export default function Breakdown({ csvUrl, directCsvUrl, directDbUrl, title: in
               measures={meta.measures}
               aggregates={aggregates}
               measureAgg={meta.measureAgg}
-              whereClause={whereClause}
+              filters={filters}
+              search={activeSearch}
+              ordinal={meta.ordinal.has(groupBy)}
+              labels={meta.labels}
               urlColumns={meta.urlColumns}
               barMeasure={barMeasure}
               onAddFilter={addFilter}
               onDimValuesUpdated={handleDimValuesUpdated}
             />
           ) : (
-            <Detail db={dbRef.current} whereClause={whereClause} urlColumns={meta.urlColumns} />
+            <Detail db={dbRef.current} filters={filters} search={activeSearch} urlColumns={meta.urlColumns} />
           )}
         </div>
       </div>

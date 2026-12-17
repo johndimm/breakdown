@@ -917,3 +917,14 @@ button:focus {
     align-items: flex-start;
   }
 }
+
+.agg-hint {
+  font-weight: normal;
+  font-size: 0.75em;
+  opacity: 0.7;
+}
+
+.blank-value {
+  font-style: italic;
+  opacity: 0.6;
+}
