@@ -19,9 +19,11 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const text = await response.text();
-    return new NextResponse(text, {
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    // Pass bytes through unchanged so SQLite files survive the proxy.
+    const body = await response.arrayBuffer();
+    const isSqlite = /\.(db|sqlite3?)(\?|#|$)/i.test(url);
+    return new NextResponse(body, {
+      headers: { "Content-Type": isSqlite ? "application/octet-stream" : "text/plain; charset=utf-8" },
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Unknown error";

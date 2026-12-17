@@ -10,6 +10,7 @@
     "build:datasette": "esbuild datasette-entry.tsx --bundle --global-name=BreakdownApp --outfile=../datasette-breakdown/datasette_breakdown/static/breakdown.js --sourcemap --minify"
   },
   "dependencies": {
+    "dataset-reader": "github:johndimm/test-datasets",
     "mysql2": "^3.25.0",
     "next": "^15.1.0",
     "papaparse": "^5.4.1",

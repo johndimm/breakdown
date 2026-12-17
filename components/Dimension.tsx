@@ -4,6 +4,7 @@ import React from "react";
 
 interface DimensionProps {
   name: string;
+  label?: string;
   count: number;
   isGroupBy: boolean;
   selectedValue: string | null;
@@ -18,6 +19,7 @@ interface DimensionProps {
 
 export default function Dimension({
   name,
+  label,
   count,
   isGroupBy,
   selectedValue,
@@ -32,7 +34,7 @@ export default function Dimension({
   let titleClass = "dim-normal";
   if (isGroupBy) titleClass = "dim-groupby";
 
-  const nameSpaced = name.replace(/_/g, " ");
+  const nameSpaced = (label || name).replace(/_/g, " ");
 
   return (
     <div className="dimension">
@@ -68,7 +70,7 @@ export default function Dimension({
             onClick={() => onRemoveFilter(name)}
             title="Click to remove filter"
           >
-            {selectedValue} <span className="remove-x">&times;</span>
+            {selectedValue === "" ? "(blank)" : selectedValue} <span className="remove-x">&times;</span>
           </div>
         </div>
       )}

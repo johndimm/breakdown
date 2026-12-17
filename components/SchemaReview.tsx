@@ -29,7 +29,7 @@ interface SchemaReviewProps {
 }
 
 export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, onConfirm }: SchemaReviewProps) {
-  const totalRows = db.getTotalRows("");
+  const totalRows = db.getTotalRows();
   const allCardinalities = useMemo(() => db.getAllCardinalities(), [db]);
 
   const initialSettings = useMemo(() => {
@@ -53,12 +53,16 @@ export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, 
 
     // Build in order: dimensions (sorted), measures, excluded
     const result: ColumnSetting[] = [];
-    for (const d of meta.dimensions) result.push(makeSetting(d, "dimension"));
+    for (const d of meta.dimensions) {
+      if (d.endsWith("_etc") && meta.multiValueColumns.has(d.slice(0, -4))) continue;
+      result.push(makeSetting(d, "dimension"));
+    }
     for (const m of meta.measures) {
       if (m === "count") continue;
       result.push(makeSetting(m, "measure"));
     }
     for (const col of meta.columns) {
+      if (col.name.endsWith("__sort")) continue;
       if (!dimSet.has(col.name) && !measureSet.has(col.name)) {
         result.push(makeSetting(col.name, "excluded"));
       }
@@ -114,6 +118,7 @@ export default function SchemaReview({ db, meta, barMeasure: initialBarMeasure, 
 
       if (s.role === "dimension") {
         newDimensions.push(s.name);
+        if (meta.multiValueColumns.has(s.name)) newDimensions.push(s.name + "_etc");
       } else if (s.role === "measure") {
         if (s.originalType === "TEXT") {
           db.convertToMeasure(s.name);

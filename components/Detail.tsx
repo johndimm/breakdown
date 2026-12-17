@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useEffect, useState, useCallback } from "react";
-import { BreakdownDatabase } from "@/lib/database";
+import { BreakdownDatabase, Filters } from "@/lib/database";
 
 interface DetailProps {
   db: BreakdownDatabase;
-  whereClause: string;
+  filters: Filters;
+  search: string;
   urlColumns: Record<string, "image" | "link">;
 }
 
@@ -17,7 +18,7 @@ function renderCell(value: string, colType?: "image" | "link") {
   return <a href={value} target="_blank" rel="noopener noreferrer">link</a>;
 }
 
-export default function Detail({ db, whereClause, urlColumns }: DetailProps) {
+export default function Detail({ db, filters, search, urlColumns }: DetailProps) {
   const [header, setHeader] = useState<string[]>([]);
   const [rows, setRows] = useState<Record<string, string | number>[]>([]);
   const [limit, setLimit] = useState(100);
@@ -25,10 +26,10 @@ export default function Detail({ db, whereClause, urlColumns }: DetailProps) {
   const [sortDir, setSortDir] = useState<"ASC" | "DESC">("DESC");
 
   const runQuery = useCallback(() => {
-    const result = db.getDetail(whereClause, orderBy, sortDir, limit);
+    const result = db.getDetail(filters, search, orderBy, sortDir, limit);
     setHeader(result.header);
     setRows(result.rows);
-  }, [db, whereClause, orderBy, sortDir, limit]);
+  }, [db, filters, search, orderBy, sortDir, limit]);
 
   useEffect(() => {
     runQuery();
@@ -46,7 +47,7 @@ export default function Detail({ db, whereClause, urlColumns }: DetailProps) {
   }
 
   function downloadCSV() {
-    const result = db.getDetail(whereClause, orderBy, sortDir, 100000000);
+    const result = db.getDetail(filters, search, orderBy, sortDir, 100000000);
     const csvHeader = result.header.join("\t");
     const csvRows = result.rows
       .map((r) => result.header.map((h) => r[h]).join("\t"))

@@ -1,10 +1,13 @@
+import { analyzeDataset, binIndex } from "dataset-reader";
+import type { Analysis, AnalyzedColumn } from "dataset-reader";
+
 export interface ColumnInfo {
   name: string;
   type: "TEXT" | "REAL";
 }
 
 export interface Transform {
-  type: "split" | "parse" | "detect" | "exclude";
+  type: "split" | "parse" | "detect" | "exclude" | "derive";
   description: string;
   columns: string[];
 }
@@ -14,10 +17,23 @@ export interface DatasetMeta {
   measures: string[];
   measureAgg: Record<string, "SUM" | "AVG">;
   columns: ColumnInfo[];
+  /** List-valued dimensions. Each has a virtual "<name>_etc" companion. */
   multiValueColumns: Set<string>;
   urlColumns: Record<string, "image" | "link">;
   transforms: Transform[];
+  /** Dimensions whose values have a natural order (years, ranges, months). */
+  ordinal: Set<string>;
+  /** Ordinal dimensions whose values are numbers stored as text. */
+  numericDims: Set<string>;
+  /** Range dimensions sort by a hidden bin-index column. */
+  sortKeys: Record<string, string>;
+  /** Dimensions with an "All" member (pre-aggregated cubes). */
+  rollups: Record<string, string>;
+  /** Display names, e.g. "runtime (min)". */
+  labels: Record<string, string>;
 }
+
+export type Filters = Record<string, string>;
 
 interface ExecResult {
   columns: string[];
@@ -30,6 +46,10 @@ export function setWasmBasePath(path: string) {
   wasmBasePath = path.endsWith("/") ? path : path + "/";
 }
 
+export function getWasmUrl() {
+  return `${wasmBasePath}sql-wasm.wasm`;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let sqlPromise: Promise<any> | null = null;
 
@@ -38,34 +58,24 @@ async function getSqlJs() {
     sqlPromise = import("sql.js").then((mod) => {
       const initSqlJs = mod.default;
       return initSqlJs({
-        locateFile: () => `${wasmBasePath}sql-wasm.wasm`,
+        locateFile: () => getWasmUrl(),
       });
     });
   }
   return sqlPromise;
 }
 
-function isNumeric(value: string): boolean {
-  if (value === "" || value == null) return false;
-  return !isNaN(parseFloat(value)) && isFinite(Number(value));
-}
+const q = (name: string) => `"${String(name).replace(/"/g, '""')}"`;
+const lit = (v: string) => `'${String(v).replace(/'/g, "''")}'`;
+const listTable = (dim: string) => q(`list__${dim}`);
 
-function clean(s: string): string {
-  return s.replace(/[^_a-zA-Z0-9]/g, "");
-}
+export const ETC = "_etc";
 
-function parseAwards(text: string): Record<string, number> {
-  const result = { Oscar_wins: 0, Oscar_noms: 0, Other_wins: 0, Other_noms: 0 };
-  if (!text || text === "N/A") return result;
-  const wonOscar = text.match(/[Ww]on (\d+) Oscar/);
-  if (wonOscar) result.Oscar_wins = parseInt(wonOscar[1]);
-  const nomOscar = text.match(/[Nn]ominated for (\d+) Oscar/);
-  if (nomOscar) result.Oscar_noms = parseInt(nomOscar[1]);
-  const otherWins = text.match(/(?:Another |^)(\d+) win/);
-  if (otherWins) result.Other_wins = parseInt(otherWins[1]);
-  const otherNoms = text.match(/(\d+) nomination/);
-  if (otherNoms) result.Other_noms = parseInt(otherNoms[1]);
-  return result;
+// Range dimensions are made for at most this many measures (the first ones).
+const MAX_RANGE_DIMS = 6;
+
+export function baseOf(dim: string): string {
+  return dim.endsWith(ETC) ? dim.slice(0, -ETC.length) : dim;
 }
 
 export class BreakdownDatabase {
@@ -73,9 +83,14 @@ export class BreakdownDatabase {
   private db: any = null;
   private _meta: DatasetMeta | null = null;
   private _viewSql: string | null = null;
+  private _analysis: Analysis | null = null;
 
   get meta(): DatasetMeta | null {
     return this._meta;
+  }
+
+  get analysis(): Analysis | null {
+    return this._analysis;
   }
 
   get viewSql(): string | null {
@@ -86,798 +101,337 @@ export class BreakdownDatabase {
     this._viewSql = sql;
   }
 
-  private static readonly NUMERIC_TYPES = ["INTEGER", "REAL", "NUMERIC", "FLOAT", "DOUBLE", "INT", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL"];
-  private static readonly ID_PATTERNS = ["id", "year", "decade", "version", "code"];
-
-  private _classifyColumn(name: string, sqlType: string): ColumnInfo {
-    const isNumeric = BreakdownDatabase.NUMERIC_TYPES.some((t) => sqlType.includes(t));
-    const lowerName = name.toLowerCase();
-    const isIdLike = BreakdownDatabase.ID_PATTERNS.some((p) => lowerName.includes(p));
-    return { name, type: isNumeric && !isIdLike ? "REAL" : "TEXT" };
+  private exec(sql: string): ExecResult[] {
+    return this.db.exec(sql);
   }
 
-  private _buildAutoJoin(tableNames: string[]): { sql: string; columns: ColumnInfo[] } {
-    interface FKRelation {
-      fromTable: string;
-      toTable: string;
-      pairs: { from: string; to: string }[];
-    }
-
-    const relations: FKRelation[] = [];
-    for (const table of tableNames) {
-      const fkResult: ExecResult[] = this.db.exec(`PRAGMA foreign_key_list("${table}")`);
-      if (fkResult.length === 0) continue;
-
-      const byId = new Map<number, FKRelation>();
-      for (const row of fkResult[0].values) {
-        const id = row[0] as number;
-        const toTable = String(row[2]);
-        const fromCol = String(row[3]);
-        let toCol = String(row[4] ?? "");
-
-        if (!toCol) {
-          const pkResult: ExecResult[] = this.db.exec(`PRAGMA table_info("${toTable}")`);
-          if (pkResult.length > 0) {
-            const pkRow = pkResult[0].values.find((r) => (r[5] as number) > 0);
-            if (pkRow) toCol = String(pkRow[1]);
-          }
-        }
-
-        if (!byId.has(id)) {
-          byId.set(id, { fromTable: table, toTable, pairs: [] });
-        }
-        byId.get(id)!.pairs.push({ from: fromCol, to: toCol });
-      }
-
-      for (const rel of byId.values()) {
-        if (rel.fromTable === rel.toTable) continue;
-        relations.push(rel);
-      }
-    }
-
-    // No FKs — fall back to the largest table
-    if (relations.length === 0) {
-      let largest = tableNames[0];
-      let maxRows = 0;
-      for (const t of tableNames) {
-        const count = (this.db.exec(`SELECT COUNT(*) FROM "${t}"`)[0]?.values[0][0] as number) || 0;
-        if (count > maxRows) { maxRows = count; largest = t; }
-      }
-      const pragma: ExecResult[] = this.db.exec(`PRAGMA table_info("${largest}")`);
-      const cols = pragma.length > 0
-        ? pragma[0].values.map((r: (string | number | null)[]) =>
-            this._classifyColumn(String(r[1]), String(r[2]).toUpperCase()))
-        : [];
-      return { sql: `SELECT * FROM "${largest}"`, columns: cols };
-    }
-
-    // Find fact table: most tables reachable via outgoing FKs
-    let factTable = tableNames[0];
-    let maxReach = 0;
-    for (const table of tableNames) {
-      const visited = new Set<string>();
-      const queue = [table];
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        for (const rel of relations) {
-          if (rel.fromTable === current && !visited.has(rel.toTable)) {
-            visited.add(rel.toTable);
-            queue.push(rel.toTable);
-          }
-        }
-      }
-      if (visited.size > maxReach) {
-        maxReach = visited.size;
-        factTable = table;
-      } else if (visited.size === maxReach && visited.size > 0) {
-        const countA = (this.db.exec(`SELECT COUNT(*) FROM "${table}"`)[0]?.values[0][0] as number) || 0;
-        const countB = (this.db.exec(`SELECT COUNT(*) FROM "${factTable}"`)[0]?.values[0][0] as number) || 0;
-        if (countA > countB) factTable = table;
-      }
-    }
-
-    // BFS from fact table to build JOINs
-    const joined = new Set([factTable]);
-    const joinClauses: string[] = [];
-    const fkCols = new Set<string>();
-    const bfsQueue = [factTable];
-
-    while (bfsQueue.length > 0) {
-      const current = bfsQueue.shift()!;
-      for (const rel of relations) {
-        if (rel.fromTable === current && !joined.has(rel.toTable)) {
-          joined.add(rel.toTable);
-          const cond = rel.pairs
-            .map((p) => `"${rel.fromTable}"."${p.from}" = "${rel.toTable}"."${p.to}"`)
-            .join(" AND ");
-          joinClauses.push(`LEFT JOIN "${rel.toTable}" ON ${cond}`);
-          for (const p of rel.pairs) {
-            fkCols.add(`${rel.fromTable}.${p.from}`);
-            fkCols.add(`${rel.toTable}.${p.to}`);
-          }
-          bfsQueue.push(rel.toTable);
-        }
-      }
-    }
-
-    // Collect non-PK, non-FK columns from each joined table
-    interface ColEntry { table: string; name: string; sqlType: string }
-    const tableColMap = new Map<string, ColEntry[]>();
-    const nameCount = new Map<string, number>();
-
-    for (const table of joined) {
-      const pragma: ExecResult[] = this.db.exec(`PRAGMA table_info("${table}")`);
-      if (pragma.length === 0) continue;
-      const entries: ColEntry[] = [];
-      for (const row of pragma[0].values) {
-        const colName = String(row[1]);
-        const sqlType = String(row[2]).toUpperCase();
-        const isPK = (row[5] as number) > 0;
-        const isFK = fkCols.has(`${table}.${colName}`);
-        if (isPK || isFK) continue;
-        entries.push({ table, name: colName, sqlType });
-        nameCount.set(colName, (nameCount.get(colName) || 0) + 1);
-      }
-      tableColMap.set(table, entries);
-    }
-
-    // Build SELECT with aliases for duplicate column names
-    const selectParts: string[] = [];
-    const resultColumns: ColumnInfo[] = [];
-
-    for (const table of joined) {
-      const entries = tableColMap.get(table) || [];
-      const singleCol = entries.length === 1;
-      for (const entry of entries) {
-        let alias: string;
-        if ((nameCount.get(entry.name) || 0) > 1) {
-          alias = singleCol ? table : `${table}_${entry.name}`;
-        } else {
-          alias = entry.name;
-        }
-        selectParts.push(`"${table}"."${entry.name}" AS "${alias}"`);
-        resultColumns.push(this._classifyColumn(alias, entry.sqlType));
-      }
-    }
-
-    if (selectParts.length === 0) {
-      const cols = tableNames.map(() => "*").join(", ");
-      return { sql: `SELECT ${cols} FROM "${factTable}" ${joinClauses.join(" ")}`, columns: [] };
-    }
-
-    return {
-      sql: `SELECT ${selectParts.join(", ")} FROM "${factTable}" ${joinClauses.join(" ")}`,
-      columns: resultColumns,
-    };
+  private isList(dim: string): boolean {
+    return !!this._meta && this._meta.multiValueColumns.has(baseOf(dim));
   }
 
-  async loadSqliteFile(buffer: ArrayBuffer, tableName?: string) {
-    const SQL = await getSqlJs();
-    this.db = new SQL.Database(new Uint8Array(buffer));
-
-    const tableNames = this.getTableNames();
-    if (tableNames.length === 0) throw new Error("No tables found in database");
-
-    this.db.run("DROP VIEW IF EXISTS data");
-    this.db.run("DROP TABLE IF EXISTS data");
-
-    let columns: ColumnInfo[];
-
-    if (tableName) {
-      const viewSql = `SELECT * FROM "${tableName}"`;
-      this.db.run(`CREATE VIEW data AS ${viewSql}`);
-      this._viewSql = viewSql;
-      const pragma: ExecResult[] = this.db.exec(`PRAGMA table_info("${tableName}")`);
-      columns = pragma.length > 0
-        ? pragma[0].values.map((r: (string | number | null)[]) =>
-            this._classifyColumn(String(r[1]), String(r[2]).toUpperCase()))
-        : [];
-    } else if (tableNames.length === 1) {
-      const viewSql = `SELECT * FROM "${tableNames[0]}"`;
-      this.db.run(`CREATE VIEW data AS ${viewSql}`);
-      this._viewSql = viewSql;
-      const pragma: ExecResult[] = this.db.exec(`PRAGMA table_info("${tableNames[0]}")`);
-      columns = pragma.length > 0
-        ? pragma[0].values.map((r: (string | number | null)[]) =>
-            this._classifyColumn(String(r[1]), String(r[2]).toUpperCase()))
-        : [];
-    } else {
-      const result = this._buildAutoJoin(tableNames);
-      this.db.run(`CREATE VIEW data AS ${result.sql}`);
-      this._viewSql = result.sql;
-      columns = result.columns;
-    }
-
-    const dimensions = columns.filter((c) => c.type === "TEXT").map((c) => c.name);
-    const measures = columns.filter((c) => c.type === "REAL").map((c) => c.name);
-    measures.push("count");
-
-    const AVG_PATTERNS = ["rating", "score", "rate", "avg", "average", "percent", "pct"];
-    const measureAgg: Record<string, "SUM" | "AVG"> = {};
-    for (const m of measures) {
-      const lower = m.toLowerCase();
-      measureAgg[m] = AVG_PATTERNS.some((p) => lower.includes(p)) ? "AVG" : "SUM";
-    }
-    measureAgg["count"] = "SUM";
-
-    const SAMPLE_SIZE = 200;
-    const IMAGE_PATTERNS = ["poster", "image", "img", "photo", "thumbnail", "thumb", "avatar", "logo", "icon"];
-    const urlColumns: Record<string, "image" | "link"> = {};
-    for (const col of columns) {
-      if (col.type !== "TEXT") continue;
-      const sampleResult: ExecResult[] = this.db.exec(
-        `SELECT "${col.name}" FROM data WHERE "${col.name}" IS NOT NULL AND "${col.name}" != '' LIMIT ${SAMPLE_SIZE}`
-      );
-      if (sampleResult.length > 0) {
-        const hasUrl = sampleResult[0].values.some(
-          (r: (string | number | null)[]) => {
-            const v = String(r[0] || "");
-            return v.startsWith("http://") || v.startsWith("https://");
-          }
-        );
-        if (hasUrl) {
-          const lower = col.name.toLowerCase();
-          urlColumns[col.name] = IMAGE_PATTERNS.some((p) => lower.includes(p)) ? "image" : "link";
-        }
-      }
-    }
-
-    const transforms: Transform[] = [];
-    const urlColSet = new Set(Object.keys(urlColumns));
-    if (urlColSet.size > 0) {
-      transforms.push({
-        type: "detect",
-        description: `URL columns detected: ${[...urlColSet].map((c) => `${c} (${urlColumns[c]})`).join(", ")}`,
-        columns: [...urlColSet],
-      });
-    }
-
-    const excludedDims = new Set(urlColSet);
-    const totalRows = (this.db.exec("SELECT COUNT(*) FROM data")[0]?.values[0][0] as number) || 0;
-    if (totalRows > 0 && dimensions.length > 0) {
-      const countSql = dimensions.map((d) => `COUNT(DISTINCT "${d}") as "${d}"`).join(", ");
-      const countResult: ExecResult[] = this.db.exec(`SELECT ${countSql} FROM data`);
-      if (countResult.length > 0) {
-        const row = countResult[0];
-        const rowLevelExcluded: string[] = [];
-        row.columns.forEach((col: string, i: number) => {
-          const distinct = row.values[0][i] as number;
-          if (distinct > totalRows * 0.8) {
-            excludedDims.add(col);
-            rowLevelExcluded.push(col);
-          }
-        });
-        if (rowLevelExcluded.length > 0) {
-          transforms.push({
-            type: "exclude",
-            description: `Excluded as row-level data (>80% unique): ${rowLevelExcluded.join(", ")}`,
-            columns: rowLevelExcluded,
-          });
-        }
-      }
-    }
-
-    const finalDimensions = dimensions.filter((d) => !excludedDims.has(d));
-
-    // Detect multi-value dimension columns from sampled data (check all TEXT columns, not just non-excluded)
-    const MULTI_SAMPLE = 200;
-    const multiValueColumns = new Set<string>();
-    for (const dim of dimensions) {
-      const sampleResult: ExecResult[] = this.db.exec(
-        `SELECT "${dim}" FROM data WHERE "${dim}" IS NOT NULL AND "${dim}" != '' LIMIT ${MULTI_SAMPLE}`
-      );
-      if (sampleResult.length === 0) continue;
-      let hitCount = 0;
-      const vals = sampleResult[0].values;
-      for (const r of vals) {
-        if (String(r[0] || "").includes(", ")) hitCount++;
-      }
-      const hitRatio = hitCount / vals.length;
-      if (hitRatio <= 0.1) continue;
-
-      // Skip free-text columns: if average part length is long, it's prose, not a list
-      let totalPartLen = 0;
-      let partCount = 0;
-      for (const r of vals) {
-        const val = String(r[0] || "");
-        if (val.includes(", ")) {
-          const parts = val.split(", ");
-          for (const p of parts) { totalPartLen += p.trim().length; partCount++; }
-        }
-      }
-      const avgPartLen = partCount > 0 ? totalPartLen / partCount : 0;
-      if (avgPartLen > 50) continue;
-
-      if (hitRatio <= 0.5) {
-        const checkResult: ExecResult[] = this.db.exec(
-          `SELECT "${dim}" FROM data WHERE "${dim}" IS NOT NULL AND "${dim}" != '' LIMIT 1000`
-        );
-        if (checkResult.length > 0) {
-          const standalone = new Set<string>();
-          const afterParts = new Set<string>();
-          for (const r of checkResult[0].values) {
-            const val = String(r[0] || "");
-            if (!val.includes(", ")) {
-              standalone.add(val);
-            } else {
-              const parts = val.split(", ");
-              for (let p = 1; p < parts.length; p++) afterParts.add(parts[p].trim());
-            }
-          }
-          let matchCount = 0;
-          for (const part of afterParts) {
-            if (standalone.has(part)) matchCount++;
-          }
-          const forwardRatio = afterParts.size > 0 ? matchCount / afterParts.size : 0;
-          const reverseRatio = standalone.size > 0 ? matchCount / standalone.size : 0;
-          if (forwardRatio < 0.2 && reverseRatio < 0.4) continue;
-        }
-      }
-
-      multiValueColumns.add(dim);
-    }
-
-    // If multi-value columns were found, rebuild the view to split them
-    if (multiValueColumns.size > 0 && this._viewSql) {
-      const origViewSql = this._viewSql;
-      this.db.run("DROP VIEW IF EXISTS data");
-
-      const selectParts: string[] = [];
-      const newColumns: ColumnInfo[] = [];
-      const newDimensions: string[] = [];
-
-      const newExcludedDims = new Set(excludedDims);
-      for (const col of columns) {
-        if (multiValueColumns.has(col.name)) {
-          const wasExcluded = excludedDims.has(col.name);
-          selectParts.push(
-            `CASE WHEN INSTR("${col.name}", ', ') > 0 THEN SUBSTR("${col.name}", 1, INSTR("${col.name}", ', ') - 1) ELSE "${col.name}" END AS "${col.name}"`
-          );
-          const etcName = `${col.name}_etc`;
-          selectParts.push(
-            `CASE WHEN INSTR("${col.name}", ', ') > 0 THEN SUBSTR("${col.name}", INSTR("${col.name}", ', ') + 2) ELSE '' END AS "${etcName}"`
-          );
-          newColumns.push({ name: col.name, type: "TEXT" });
-          newColumns.push({ name: etcName, type: "TEXT" });
-          if (!wasExcluded) {
-            newDimensions.push(col.name);
-            newDimensions.push(etcName);
-          } else {
-            newExcludedDims.add(col.name);
-            newExcludedDims.add(etcName);
-          }
-          transforms.push({
-            type: "split",
-            description: `Split "${col.name}" into first value and "${etcName}" (remaining values)`,
-            columns: [col.name, etcName],
-          });
-        } else {
-          selectParts.push(`"${col.name}"`);
-          newColumns.push(col);
-          if (col.type === "TEXT" && !excludedDims.has(col.name) && finalDimensions.includes(col.name)) {
-            newDimensions.push(col.name);
-          }
-        }
-      }
-
-      const newViewSql = `SELECT ${selectParts.join(", ")} FROM (${origViewSql})`;
-      this.db.run(`CREATE VIEW data AS ${newViewSql}`);
-      this._viewSql = newViewSql;
-
-      this._meta = {
-        dimensions: newDimensions,
-        measures,
-        measureAgg,
-        columns: newColumns,
-        multiValueColumns,
-        urlColumns,
-        transforms,
-      };
-    } else {
-      this._meta = {
-        dimensions: finalDimensions,
-        measures,
-        measureAgg,
-        columns,
-        multiValueColumns: new Set(),
-        urlColumns,
-        transforms,
-      };
-    }
+  private isEtc(dim: string): boolean {
+    return dim.endsWith(ETC) && this.isList(dim);
   }
 
-  getTableNames(): string[] {
-    if (!this.db) return [];
-    const result: ExecResult[] = this.db.exec(
-      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != '_settings' ORDER BY name"
-    );
-    if (result.length === 0) return [];
-    return result[0].values.map((r: (string | number | null)[]) => String(r[0]));
-  }
-
-  async loadCSV(rows: Record<string, string>[]) {
-    if (rows.length === 0) return;
-    this._viewSql = null;
+  /**
+   * Load rows (string values) after running the shared column analysis.
+   */
+  async loadRows(rows: Record<string, string>[], options: { imageBaseUrl?: string; viewSql?: string } = {}) {
+    if (rows.length === 0) throw new Error("No rows found");
+    const analysis = analyzeDataset(rows, { imageBaseUrl: options.imageBaseUrl });
+    this._analysis = analysis;
+    this._viewSql = options.viewSql || null;
 
     const SQL = await getSqlJs();
     this.db = new SQL.Database();
 
-    const rawHeaders = Object.keys(rows[0]);
-    const headers = rawHeaders.map((h) => clean(h));
-    const displayNames: Record<string, string> = {};
-    rawHeaders.forEach((h, i) => {
-      displayNames[headers[i]] = h;
-    });
-
-    // Guess types from first non-empty row
-    const sampleRow = rows.find((r) =>
-      rawHeaders.some((h) => r[h] !== "" && r[h] != null)
-    ) || rows[0];
-
-    const columns: ColumnInfo[] = headers.map((h, i) => {
-      const raw = rawHeaders[i];
-      const val = sampleRow[raw] || "";
-      const lowerName = h.toLowerCase();
-      if (
-        isNumeric(val) &&
-        !lowerName.includes("id") &&
-        !lowerName.includes("year") &&
-        !lowerName.includes("decade") &&
-        !lowerName.includes("version") &&
-        !lowerName.includes("code")
-      ) {
-        return { name: h, type: "REAL" as const };
-      }
-      return { name: h, type: "TEXT" as const };
-    });
-
-    const dimensions = columns.filter((c) => c.type === "TEXT").map((c) => c.name);
-    const measures = columns.filter((c) => c.type === "REAL").map((c) => c.name);
-    measures.push("count");
-
-    const transforms: Transform[] = [];
-
-    // Detect multi-value dimension columns (values containing ", ")
-    // and split them into numbered columns (e.g. Country -> Country1, Country2)
-    const multiValueRaw = new Set<string>();
-    const multiValueClean = new Set<string>();
-    const SAMPLE_SIZE = Math.min(rows.length, 200);
-    const maxParts: Record<string, number> = {};
-    for (const dim of dimensions) {
-      const rawIdx = headers.indexOf(dim);
-      const rawName = rawHeaders[rawIdx];
-      let hitCount = 0;
-      for (let i = 0; i < SAMPLE_SIZE; i++) {
-        const val = rows[i][rawName] || "";
-        if (val.includes(", ")) hitCount++;
-      }
-      const hitRatio = hitCount / SAMPLE_SIZE;
-      if (hitRatio > 0.1) {
-        // Skip free-text columns: if average part length is long, it's prose, not a list
-        let csvTotalPartLen = 0;
-        let csvPartCount = 0;
-        for (let i = 0; i < SAMPLE_SIZE; i++) {
-          const val = rows[i][rawName] || "";
-          if (val.includes(", ")) {
-            const parts = val.split(", ");
-            for (const p of parts) { csvTotalPartLen += p.trim().length; csvPartCount++; }
-          }
-        }
-        const csvAvgPartLen = csvPartCount > 0 ? csvTotalPartLen / csvPartCount : 0;
-        if (csvAvgPartLen > 50) continue;
-
-        // Only run the standalone validation for borderline cases.
-        if (hitRatio <= 0.5) {
-          const standalone = new Set<string>();
-          const afterParts = new Set<string>();
-          const checkSize = Math.min(rows.length, 1000);
-          for (let i = 0; i < checkSize; i++) {
-            const val = rows[i][rawName] || "";
-            if (!val.includes(", ")) {
-              standalone.add(val);
-            } else {
-              const parts = val.split(", ");
-              for (let p = 1; p < parts.length; p++) {
-                afterParts.add(parts[p].trim());
-              }
-            }
-          }
-          let matchCount = 0;
-          for (const part of afterParts) {
-            if (standalone.has(part)) matchCount++;
-          }
-          const forwardRatio = afterParts.size > 0 ? matchCount / afterParts.size : 0;
-          const reverseRatio = standalone.size > 0 ? matchCount / standalone.size : 0;
-          if (forwardRatio < 0.2 && reverseRatio < 0.4) continue;
-        }
-
-        multiValueRaw.add(rawName);
-        multiValueClean.add(dim);
-        let maxP = 1;
-        for (const row of rows) {
-          const val = row[rawName] || "";
-          const parts = val.split(", ").length;
-          if (parts > maxP) maxP = parts;
-        }
-        maxParts[rawName] = maxP;
-      }
-    }
-
-    if (multiValueClean.size > 0) {
-      for (const dim of multiValueClean) {
-        transforms.push({
-          type: "split",
-          description: `Split "${dim}" into first value and "${dim}_etc" (remaining values)`,
-          columns: [dim, `${dim}_etc`],
-        });
-      }
-    }
-
-    // Parse structured text fields like Awards into numeric columns
-    const AWARDS_COLS = ["awards"];
-    const awardsParseCols = new Set<string>();
-    for (let i = 0; i < columns.length; i++) {
-      if (AWARDS_COLS.includes(columns[i].name.toLowerCase())) {
-        awardsParseCols.add(rawHeaders[i]);
-      }
-    }
-
-    if (awardsParseCols.size > 0) {
-      transforms.push({
-        type: "parse",
-        description: `Parsed "Awards" text into Oscar_wins, Oscar_noms, Other_wins, Other_noms`,
-        columns: ["Oscar_wins", "Oscar_noms", "Other_wins", "Other_noms"],
-      });
-    }
-
-    // Build expanded column list, replacing multi-value columns with numbered ones
-    const finalColumns: ColumnInfo[] = [];
-    const finalDimensions: string[] = [];
-    const insertMap: { rawName: string; colType: "TEXT" | "REAL"; splitIndex?: number; awardsField?: string }[] = [];
-
-    for (let i = 0; i < columns.length; i++) {
-      const col = columns[i];
-      const rawName = rawHeaders[i];
-      if (awardsParseCols.has(rawName)) {
-        const fields = ["Oscar_wins", "Oscar_noms", "Other_wins", "Other_noms"];
-        for (const f of fields) {
-          finalColumns.push({ name: f, type: "REAL" });
-          insertMap.push({ rawName, colType: "REAL", awardsField: f });
-        }
-      } else if (multiValueRaw.has(rawName)) {
-        finalColumns.push({ name: col.name, type: "TEXT" });
-        finalDimensions.push(col.name);
-        insertMap.push({ rawName, colType: "TEXT", splitIndex: 0 });
-
-        const restName = `${col.name}_etc`;
-        finalColumns.push({ name: restName, type: "TEXT" });
-        finalDimensions.push(restName);
-        insertMap.push({ rawName, colType: "TEXT", splitIndex: -1 });
-      } else {
-        finalColumns.push(col);
-        if (col.type === "TEXT") finalDimensions.push(col.name);
-        insertMap.push({ rawName, colType: col.type });
-      }
-    }
-
-    const finalMeasures = finalColumns.filter((c) => c.type === "REAL").map((c) => c.name);
-    finalMeasures.push("count");
-
-    const AVG_PATTERNS = ["rating", "score", "rate", "avg", "average", "percent", "pct"];
+    const cols = analysis.columns.filter((c) => c.role !== "hidden");
+    const columns: ColumnInfo[] = [];
+    const labels: Record<string, string> = {};
     const measureAgg: Record<string, "SUM" | "AVG"> = {};
-    for (const m of finalMeasures) {
-      const lower = m.toLowerCase();
-      measureAgg[m] = AVG_PATTERNS.some((p) => lower.includes(p)) ? "AVG" : "SUM";
-    }
-    measureAgg["count"] = "SUM";
-
-    const avgMeasures = finalMeasures.filter((m) => measureAgg[m] === "AVG");
-    if (avgMeasures.length > 0) {
-      transforms.push({
-        type: "detect",
-        description: `Detected as averages (not totals): ${avgMeasures.join(", ")}`,
-        columns: avgMeasures,
-      });
-    }
-
-    // Detect URL columns and classify as image or link
-    const IMAGE_PATTERNS = ["poster", "image", "img", "photo", "thumbnail", "thumb", "avatar", "logo", "icon"];
     const urlColumns: Record<string, "image" | "link"> = {};
-    const urlColSet = new Set<string>();
-    for (let ci = 0; ci < finalColumns.length; ci++) {
-      const col = finalColumns[ci];
-      if (col.type !== "TEXT") continue;
-      const rawName = insertMap[ci].rawName;
-      let isUrl = false;
-      for (let i = 0; i < SAMPLE_SIZE; i++) {
-        const val = rows[i]?.[rawName] || "";
-        if (val.startsWith("http://") || val.startsWith("https://")) {
-          isUrl = true;
-          break;
-        }
-      }
-      if (isUrl) {
-        const lower = col.name.toLowerCase();
-        const isImage = IMAGE_PATTERNS.some((p) => lower.includes(p));
-        urlColumns[col.name] = isImage ? "image" : "link";
-        urlColSet.add(col.name);
-      }
-    }
+    const ordinal = new Set<string>();
+    const numericDims = new Set<string>();
+    const sortKeys: Record<string, string> = {};
+    const rollups: Record<string, string> = {};
+    const lists = new Set<string>();
+    const scored: { name: string; score: number }[] = [];
+    const measures: string[] = [];
+    const transforms: Transform[] = [...(analysis.transforms as Transform[])];
 
-    if (urlColSet.size > 0) {
-      transforms.push({
-        type: "detect",
-        description: `URL columns detected: ${[...urlColSet].map((c) => `${c} (${urlColumns[c]})`).join(", ")}`,
-        columns: [...urlColSet],
+    const unitLabel = (c: AnalyzedColumn) => {
+      const base = c.name;
+      if (!c.unit) return base;
+      if (c.unit.startsWith("/")) return `${base} (${c.unit.slice(1)} max)`;
+      return `${base} (${c.unit})`;
+    };
+
+    // Columns stored in the table, in a fixed order.
+    const stored: { name: string; type: "TEXT" | "REAL" | "INTEGER"; get: (i: number) => string | number | null }[] = [];
+
+    let rangeCount = 0;
+    for (const c of cols) {
+      const isMeasure = c.role === "measure";
+      stored.push({
+        name: c.name,
+        type: isMeasure ? "REAL" : "TEXT",
+        get: (i) => {
+          const v = analysis.rows[i][c.name];
+          if (isMeasure) return v == null || v === "" ? null : Number(v);
+          return v == null ? "" : String(v);
+        },
       });
+      columns.push({ name: c.name, type: isMeasure ? "REAL" : "TEXT" });
+
+      if (c.kind === "image" || c.kind === "link") urlColumns[c.name] = c.kind;
+      if (c.role === "dimension") {
+        scored.push({ name: c.name, score: c.score ?? 0 });
+        if (c.ordinal) ordinal.add(c.name);
+        if (c.ordinal && c.kind !== "year" && c.derived !== "month") numericDims.add(c.name);
+        if (c.rollup) rollups[c.name] = c.rollup;
+        if (c.kind === "list") lists.add(c.name);
+      }
+      if (isMeasure || c.alsoMeasure) {
+        measures.push(c.name);
+        measureAgg[c.name] = (c.agg as "SUM" | "AVG") || "AVG";
+        labels[c.name] = unitLabel(c);
+      }
+      // Numeric measures also get a range dimension for grouping.
+      if (isMeasure && c.bins && (c.cardinality ?? 0) >= 15 && rangeCount++ < MAX_RANGE_DIMS) {
+        const bins = c.bins;
+        const rName = `${c.name}_range`;
+        const sName = `${rName}__sort`;
+        stored.push({
+          name: rName,
+          type: "TEXT",
+          get: (i) => {
+            const idx = binIndex(bins, analysis.rows[i][c.name] as number | null);
+            return idx < 0 ? "" : bins.labels[idx];
+          },
+        });
+        stored.push({
+          name: sName,
+          type: "INTEGER",
+          get: (i) => binIndex(bins, analysis.rows[i][c.name] as number | null),
+        });
+        columns.push({ name: rName, type: "TEXT" });
+        ordinal.add(rName);
+        sortKeys[rName] = sName;
+        labels[rName] = c.unit && !c.unit.startsWith("/") ? `${c.name} range (${c.unit})` : `${c.name} range`;
+        scored.push({ name: rName, score: Math.min(0.3, (c.score ?? 0.3)) });
+      }
     }
 
-    const excludedDims = new Set(urlColSet);
+    if (measures.length > 0) {
+      const rangeDims = scored.filter((s) => s.name.endsWith("_range")).map((s) => s.name);
+      if (rangeDims.length) {
+        transforms.push({ type: "derive", description: `Bucketed numbers into ranges: ${rangeDims.join(", ")}`, columns: rangeDims });
+      }
+    }
 
-    this._meta = { dimensions: finalDimensions, measures: finalMeasures, measureAgg, columns: finalColumns, multiValueColumns: multiValueClean, urlColumns, transforms };
-
-    const colDefs = finalColumns
-      .map((c) => `"${c.name}" ${c.type}`)
-      .join(", ");
-    this.db.run(`CREATE TABLE data (${colDefs})`);
-
-    const placeholders = finalColumns.map(() => "?").join(", ");
-    const stmt = this.db.prepare(
-      `INSERT INTO data VALUES (${placeholders})`
-    );
-
+    // Create and fill the table
+    this.db.run(`CREATE TABLE data (${stored.map((s) => `${q(s.name)} ${s.type}`).join(", ")})`);
+    const stmt = this.db.prepare(`INSERT INTO data VALUES (${stored.map(() => "?").join(", ")})`);
     this.db.run("BEGIN TRANSACTION");
-    for (const row of rows) {
-      const values = insertMap.map((m) => {
-        const val = row[m.rawName];
-        if (m.awardsField) {
-          const parsed = parseAwards(val || "");
-          return parsed[m.awardsField as keyof typeof parsed];
-        }
-        if (m.splitIndex != null) {
-          const parts = (val || "").split(", ").map((s) => s.trim());
-          if (m.splitIndex === -1) {
-            return parts.slice(1).join(", ");
-          }
-          return parts[m.splitIndex] || "";
-        }
-        if (m.colType === "REAL") {
-          const n = parseFloat(val);
-          return isNaN(n) ? 0 : n;
-        }
-        return val || "";
-      });
-      stmt.run(values);
+    const N = analysis.rows.length;
+    for (let i = 0; i < N; i++) {
+      stmt.run(stored.map((s) => s.get(i)));
     }
     stmt.free();
+
+    // List side tables: one row per (row, item)
+    for (const dim of lists) {
+      this.db.run(`CREATE TABLE ${listTable(dim)} (rid INTEGER, v TEXT)`);
+      const ls = this.db.prepare(`INSERT INTO ${listTable(dim)} VALUES (?, ?)`);
+      for (let i = 0; i < N; i++) {
+        const cell = String(analysis.rows[i][dim] ?? "");
+        if (!cell) continue;
+        for (const item of cell.split(", ")) if (item) ls.run([i + 1, item]);
+      }
+      ls.free();
+    }
     this.db.run("COMMIT");
 
-    // Create indexes on dimension columns for faster filtering
-    for (const dim of dimensions) {
-      this.db.run(`CREATE INDEX IF NOT EXISTS "idx_${dim}" ON data ("${dim}")`);
+    for (const s of scored) {
+      if (!lists.has(s.name)) this.db.run(`CREATE INDEX ${q("idx_" + s.name)} ON data (${q(s.name)})`);
+    }
+    for (const dim of lists) {
+      this.db.run(`CREATE INDEX ${q("idx_lv_" + dim)} ON ${listTable(dim)} (v, rid)`);
+      this.db.run(`CREATE INDEX ${q("idx_lr_" + dim)} ON ${listTable(dim)} (rid)`);
     }
 
-    // Exclude columns whose cardinality is close to total rows (row-level data)
-    const totalRows = rows.length;
-    const rowLevelExcluded: string[] = [];
-    if (totalRows > 0 && finalDimensions.length > 0) {
-      const countSql = finalDimensions
-        .map((d) => `COUNT(DISTINCT "${d}") as "${d}"`)
-        .join(", ");
-      const countResult: ExecResult[] = this.db.exec(`SELECT ${countSql} FROM data`);
-      if (countResult.length > 0) {
-        const row = countResult[0];
-        row.columns.forEach((col: string, i: number) => {
-          const distinct = row.values[0][i] as number;
-          if (distinct > totalRows * 0.8) {
-            excludedDims.add(col);
-            rowLevelExcluded.push(col);
-          }
-        });
-      }
+    // Dimension order: best first; each list is followed by its _etc companion.
+    scored.sort((a, b) => b.score - a.score);
+    const dimensions: string[] = [];
+    for (const s of scored) {
+      dimensions.push(s.name);
+      if (lists.has(s.name)) dimensions.push(s.name + ETC);
     }
-    if (rowLevelExcluded.length > 0) {
-      transforms.push({
-        type: "exclude",
-        description: `Excluded as row-level data (>80% unique): ${rowLevelExcluded.join(", ")}`,
-        columns: rowLevelExcluded,
-      });
-    }
-    if (excludedDims.size > 0) {
-      this._meta!.dimensions = finalDimensions.filter((d) => !excludedDims.has(d));
-    }
-    this._meta!.transforms = transforms;
+
+    measures.push("count");
+    measureAgg["count"] = "SUM";
+
+    this._meta = {
+      dimensions,
+      measures,
+      measureAgg,
+      columns,
+      multiValueColumns: lists,
+      urlColumns,
+      transforms,
+      ordinal,
+      numericDims,
+      sortKeys,
+      rollups,
+      labels,
+    };
   }
 
-  queryCounts(
-    dimensions: string[],
-    whereClause: string
-  ): Record<string, number> {
+  // ---------- WHERE clauses ----------
+
+  private filterPredicate(dim: string, value: string): string {
+    if (this.isList(dim)) {
+      return `data.rowid IN (SELECT rid FROM ${listTable(baseOf(dim))} WHERE v = ${lit(value)})`;
+    }
+    if (value === "") return `(${q(dim)} = '' OR ${q(dim)} IS NULL)`;
+    return `${q(dim)} = ${lit(value)}`;
+  }
+
+  searchPredicate(search: string): string {
+    if (!search || !this._meta) return "";
+    const esc = search.replace(/'/g, "''");
+    const textCols = this._meta.columns.filter((c) => c.type === "TEXT" && !c.name.endsWith("__sort"));
+    const parts = textCols.map((c) => `${q(c.name)} LIKE '%${esc}%'`);
+    return parts.length ? `(${parts.join(" OR ")})` : "";
+  }
+
+  /**
+   * Build the WHERE clause for the current selection.
+   * Rollup dimensions ("All") are pinned to their rollup value unless the user
+   * selected a value or the dimension is being grouped/counted (then the
+   * rollup row is excluded so totals are not double counted).
+   */
+  where(filters: Filters, search = "", groupBy: string | null = null, skipDim: string | null = null): string {
+    const parts: string[] = [];
+    for (const [dim, val] of Object.entries(filters)) {
+      if (dim === skipDim) continue;
+      parts.push(this.filterPredicate(dim, val));
+    }
+    const rollups = this._meta?.rollups || {};
+    for (const [dim, val] of Object.entries(rollups)) {
+      if (filters[dim] != null) continue;
+      if (dim === groupBy) parts.push(`${q(dim)} <> ${lit(val)}`);
+      else parts.push(`${q(dim)} = ${lit(val)}`);
+    }
+    const sp = this.searchPredicate(search);
+    if (sp) parts.push(sp);
+    return parts.join(" AND ");
+  }
+
+  private selectedListValues(dim: string, filters: Filters): string[] {
+    const base = baseOf(dim);
+    return [filters[base], filters[base + ETC]].filter((v): v is string => v != null);
+  }
+
+  // ---------- queries ----------
+
+  /** Number of distinct values of each dimension within the selection. */
+  queryCounts(dimensions: string[], filters: Filters, search = ""): Record<string, number> {
     if (!this.db || dimensions.length === 0) return {};
-
-    const selects = dimensions
-      .map((d) => `COUNT(DISTINCT "${d}") as "${d}"`)
-      .join(", ");
-    const where = whereClause ? ` WHERE ${whereClause}` : "";
-    const sql = `SELECT ${selects} FROM data${where}`;
-    const result: ExecResult[] = this.db.exec(sql);
-
-    if (result.length === 0) return {};
-    const row = result[0];
+    const parts = dimensions.map((d, i) => {
+      const w = this.where(filters, search, d);
+      const W = w ? ` WHERE ${w}` : "";
+      if (this.isList(d)) {
+        const exclude = this.isEtc(d) ? this.selectedListValues(d, filters) : [];
+        const ex = exclude.length ? ` AND l.v NOT IN (${exclude.map(lit).join(", ")})` : "";
+        return `(SELECT COUNT(DISTINCT l.v) FROM ${listTable(baseOf(d))} l WHERE l.rid IN (SELECT data.rowid FROM data${W})${ex}) AS c${i}`;
+      }
+      return `(SELECT COUNT(DISTINCT ${q(d)}) FROM data${W}) AS c${i}`;
+    });
+    const result = this.exec(`SELECT ${parts.join(", ")}`);
     const counts: Record<string, number> = {};
-    row.columns.forEach((col: string, i: number) => {
-      counts[col] = row.values[0][i] as number;
+    if (!result.length) return counts;
+    dimensions.forEach((d, i) => {
+      counts[d] = Number(result[0].values[0][i]) || 0;
     });
     return counts;
+  }
+
+  private aggExpr(m: string): string {
+    const agg = this._meta?.measureAgg[m] || "SUM";
+    // Ordinal dimensions that double as measures are stored as text.
+    const col = this._meta?.numericDims.has(m) ? `CAST(NULLIF(${q(m)}, '') AS REAL)` : q(m);
+    return `${agg}(${col})`;
   }
 
   breakdown(
     groupBy: string,
     aggregates: string[],
-    whereClause: string,
+    filters: Filters,
+    search: string,
     orderBy: string,
     sortDir: string
   ): Record<string, string | number>[] {
-    if (!this.db) return [];
+    if (!this.db || !this._meta) return [];
+    const w = this.where(filters, search, groupBy);
+    const aggParts = aggregates.map((a) => `${this.aggExpr(a)} AS ${q(a)}`);
+    const meta = this._meta;
 
-    const agg = this._meta?.measureAgg || {};
-    const aggParts = aggregates.map((a) => `${agg[a] || "SUM"}("${a}") as "${a}"`);
-    const selectParts = [`"${groupBy}"`, ...aggParts, `COUNT(*) as "count"`];
-    const selects = selectParts.join(", ");
-    const where = whereClause ? ` WHERE ${whereClause}` : "";
+    let sortExpr: string;
+    if (meta.sortKeys[groupBy]) sortExpr = `MIN(${q(meta.sortKeys[groupBy])})`;
+    else if (meta.numericDims.has(groupBy)) sortExpr = `CAST(g AS REAL)`;
+    else sortExpr = `g`;
 
-    let orderClause: string;
-    if (orderBy === "1" || orderBy === groupBy) {
-      orderClause = `"${groupBy}" ${sortDir}`;
-    } else if (orderBy === "count" || !aggregates.includes(orderBy)) {
-      orderClause = `"count" ${sortDir}`;
+    let order: string;
+    if (orderBy === "1" || orderBy === groupBy) order = `${sortExpr} ${sortDir}`;
+    else if (orderBy === "count" || !aggregates.includes(orderBy)) order = `"count" ${sortDir}`;
+    else order = `${q(orderBy)} ${sortDir}`;
+
+    let sql: string;
+    if (this.isList(groupBy)) {
+      const exclude = this.isEtc(groupBy) ? this.selectedListValues(groupBy, filters) : [];
+      const ex = exclude.length ? `l.v NOT IN (${exclude.map(lit).join(", ")})` : "";
+      const where = [w, ex].filter(Boolean).join(" AND ");
+      sql = `SELECT l.v AS g, ${[...aggParts, `COUNT(*) AS "count"`].join(", ")}
+             FROM data JOIN ${listTable(baseOf(groupBy))} l ON l.rid = data.rowid
+             ${where ? `WHERE ${where}` : ""} GROUP BY l.v ORDER BY ${order}, "count" DESC`;
     } else {
-      orderClause = `"${orderBy}" ${sortDir}`;
+      sql = `SELECT ${q(groupBy)} AS g, ${[...aggParts, `COUNT(*) AS "count"`].join(", ")}
+             FROM data ${w ? `WHERE ${w}` : ""} GROUP BY ${q(groupBy)}
+             ORDER BY (g IS NULL OR g = '') ASC, ${order}, "count" DESC`;
     }
-
-    const sql = `SELECT ${selects} FROM data${where} GROUP BY "${groupBy}" ORDER BY ${orderClause}`;
-    const result: ExecResult[] = this.db.exec(sql);
-
-    if (result.length === 0) return [];
-    return result[0].values.map((row: (string | number | null)[]) => {
+    const result = this.exec(sql);
+    if (!result.length) return [];
+    const cols = result[0].columns;
+    return result[0].values.map((row) => {
       const obj: Record<string, string | number> = {};
-      result[0].columns.forEach((col: string, i: number) => {
-        obj[col] = (row[i] ?? "") as string | number;
+      cols.forEach((c, i) => {
+        obj[c === "g" ? groupBy : c] = (row[i] ?? "") as string | number;
       });
       return obj;
     });
   }
 
+  /** True totals for the selection (AVG is weighted by rows, not by groups). */
+  totals(aggregates: string[], filters: Filters, search: string, groupBy: string | null): Record<string, number | null> {
+    if (!this.db) return {};
+    const w = this.where(filters, search, groupBy);
+    const parts = [...aggregates.map((a) => `${this.aggExpr(a)} AS ${q(a)}`), `COUNT(*) AS "count"`];
+    const result = this.exec(`SELECT ${parts.join(", ")} FROM data ${w ? `WHERE ${w}` : ""}`);
+    const out: Record<string, number | null> = {};
+    if (!result.length) return out;
+    result[0].columns.forEach((c, i) => {
+      const v = result[0].values[0][i];
+      out[c] = v == null ? null : Number(v);
+    });
+    return out;
+  }
+
+  /** Columns shown in detail tables (no helper columns). */
+  detailColumns(): string[] {
+    if (!this._meta) return [];
+    return this._meta.columns.map((c) => c.name).filter((n) => !n.endsWith("__sort") && !n.endsWith("_range"));
+  }
+
   getDetail(
-    whereClause: string,
+    filters: Filters,
+    search: string,
     orderBy: string,
     sortDir: string,
     limit: number
   ): { header: string[]; rows: Record<string, string | number>[] } {
-    if (!this.db || !this._meta)
-      return { header: [], rows: [] };
-
-    const where = whereClause ? ` WHERE ${whereClause}` : "";
-    let orderClause = "";
-    if (orderBy) {
-      orderClause = ` ORDER BY "${orderBy}" ${sortDir}`;
-    }
-
-    const sql = `SELECT * FROM data${where}${orderClause} LIMIT ${limit}`;
-    const result: ExecResult[] = this.db.exec(sql);
-
-    if (result.length === 0) {
-      return {
-        header: this._meta.columns.map((c) => c.name),
-        rows: [],
-      };
-    }
-
+    if (!this.db || !this._meta) return { header: [], rows: [] };
+    const header = this.detailColumns();
+    const w = this.where(filters, search, null);
+    const orderClause = orderBy && header.includes(orderBy) ? ` ORDER BY ${q(orderBy)} ${sortDir}` : "";
+    const sql = `SELECT ${header.map(q).join(", ")} FROM data${w ? ` WHERE ${w}` : ""}${orderClause} LIMIT ${limit}`;
+    const result = this.exec(sql);
+    if (!result.length) return { header, rows: [] };
     return {
-      header: result[0].columns,
-      rows: result[0].values.map((row: (string | number | null)[]) => {
+      header,
+      rows: result[0].values.map((row) => {
         const obj: Record<string, string | number> = {};
-        result[0].columns.forEach((col: string, i: number) => {
+        header.forEach((col, i) => {
           obj[col] = (row[i] ?? "") as string | number;
         });
         return obj;
@@ -885,52 +439,58 @@ export class BreakdownDatabase {
     };
   }
 
-  getDistinctValues(dim: string, whereClause: string): string[] {
+  /** Values of a dimension in display order (used by the ◀ ▶ arrows). */
+  getDistinctValues(dim: string, filters: Filters, search = ""): string[] {
     if (!this.db) return [];
-    const where = whereClause ? ` WHERE ${whereClause}` : "";
-    const sql = `SELECT DISTINCT "${dim}" FROM data${where} ORDER BY "${dim}"`;
-    const result: ExecResult[] = this.db.exec(sql);
-    if (result.length === 0) return [];
-    return result[0].values.map((row: (string | number | null)[]) => String(row[0] ?? ""));
+    return this.breakdown(dim, [], filters, search, "1", "ASC").map((r) => String(r[dim] ?? ""));
   }
 
-  getTotalRows(whereClause: string): number {
+  getTotalRows(filters: Filters = {}, search = ""): number {
     if (!this.db) return 0;
-    const where = whereClause ? ` WHERE ${whereClause}` : "";
-    const result: ExecResult[] = this.db.exec(`SELECT COUNT(*) FROM data${where}`);
-    if (result.length === 0) return 0;
-    return result[0].values[0][0] as number;
+    const w = this.where(filters, search, null);
+    const result = this.exec(`SELECT COUNT(*) FROM data${w ? ` WHERE ${w}` : ""}`);
+    if (!result.length) return 0;
+    return Number(result[0].values[0][0]);
   }
 
   getAllCardinalities(): Record<string, number> {
     if (!this.db || !this._meta) return {};
     const cols = this._meta.columns.map((c) => c.name);
-    const selects = cols.map((c) => `COUNT(DISTINCT "${c}") as "${c}"`).join(", ");
-    const result: ExecResult[] = this.db.exec(`SELECT ${selects} FROM data`);
-    if (result.length === 0) return {};
+    const selects = cols.map((c) => `COUNT(DISTINCT ${q(c)}) as ${q(c)}`).join(", ");
+    const result = this.exec(`SELECT ${selects} FROM data`);
     const counts: Record<string, number> = {};
-    result[0].columns.forEach((col: string, i: number) => {
-      counts[col] = result[0].values[0][i] as number;
+    if (!result.length) return counts;
+    result[0].columns.forEach((col, i) => {
+      counts[col] = Number(result[0].values[0][i]);
     });
+    for (const l of this._meta.multiValueColumns) {
+      const r = this.exec(`SELECT COUNT(DISTINCT v) FROM ${listTable(l)}`);
+      if (r.length) counts[l] = Number(r[0].values[0][0]);
+    }
     return counts;
   }
 
   getSampleValues(colName: string, limit: number = 5): string[] {
     if (!this.db) return [];
-    const result: ExecResult[] = this.db.exec(
-      `SELECT DISTINCT "${colName}" FROM data WHERE "${colName}" != '' AND "${colName}" IS NOT NULL LIMIT ${limit}`
-    );
-    if (result.length === 0) return [];
-    return result[0].values.map((row: (string | number | null)[]) => String(row[0] ?? ""));
+    const sql = this.isList(colName)
+      ? `SELECT v FROM ${listTable(baseOf(colName))} GROUP BY v ORDER BY COUNT(*) DESC LIMIT ${limit}`
+      : `SELECT DISTINCT ${q(colName)} FROM data WHERE ${q(colName)} != '' AND ${q(colName)} IS NOT NULL LIMIT ${limit}`;
+    try {
+      const result = this.exec(sql);
+      if (!result.length) return [];
+      return result[0].values.map((row) => String(row[0] ?? ""));
+    } catch {
+      return [];
+    }
   }
 
   convertToMeasure(colName: string): boolean {
     if (!this.db) return false;
     try {
       this.db.run(
-        `UPDATE data SET "${colName}" = CASE
-          WHEN "${colName}" IS NULL OR TRIM("${colName}") = '' OR "${colName}" = 'N/A' THEN 0
-          ELSE CAST(REPLACE(REPLACE(REPLACE(REPLACE(TRIM("${colName}"), '$', ''), ',', ''), ' ', ''), '%', '') AS REAL)
+        `UPDATE data SET ${q(colName)} = CASE
+          WHEN ${q(colName)} IS NULL OR TRIM(${q(colName)}) = '' OR ${q(colName)} = 'N/A' THEN NULL
+          ELSE CAST(REPLACE(REPLACE(REPLACE(REPLACE(TRIM(${q(colName)}), '$', ''), ',', ''), ' ', ''), '%', '') AS REAL)
         END`
       );
       return true;
@@ -945,11 +505,11 @@ export class BreakdownDatabase {
 
   rawQuery(sql: string): Record<string, string | number>[] {
     if (!this.db) return [];
-    const result: ExecResult[] = this.db.exec(sql);
-    if (result.length === 0) return [];
-    return result[0].values.map((row: (string | number | null)[]) => {
+    const result = this.exec(sql);
+    if (!result.length) return [];
+    return result[0].values.map((row) => {
       const obj: Record<string, string | number> = {};
-      result[0].columns.forEach((col: string, i: number) => {
+      result[0].columns.forEach((col, i) => {
         obj[col] = (row[i] ?? "") as string | number;
       });
       return obj;
@@ -958,10 +518,10 @@ export class BreakdownDatabase {
 
   exportViewCsv(): string {
     if (!this.db) return "";
-    const result: ExecResult[] = this.db.exec("SELECT * FROM data");
-    if (result.length === 0) return "";
-    const cols = result[0].columns;
-    const lines: string[] = [cols.map((c) => `"${c.replace(/"/g, '""')}"`).join(",")];
+    const header = this.detailColumns();
+    const result = this.exec(`SELECT ${header.map(q).join(", ")} FROM data`);
+    if (!result.length) return "";
+    const lines: string[] = [header.map((c) => `"${c.replace(/"/g, '""')}"`).join(",")];
     for (const row of result[0].values) {
       lines.push(
         row.map((v) => {
@@ -977,12 +537,8 @@ export class BreakdownDatabase {
   saveSettings(settings: { name: string; role: string; agg: string }[], barMeasure: string = "count") {
     if (!this.db) return;
     this.db.run("DROP TABLE IF EXISTS _settings");
-    this.db.run(
-      "CREATE TABLE _settings (name TEXT PRIMARY KEY, role TEXT, agg TEXT)"
-    );
-    const stmt = this.db.prepare(
-      "INSERT INTO _settings VALUES (?, ?, ?)"
-    );
+    this.db.run("CREATE TABLE _settings (name TEXT PRIMARY KEY, role TEXT, agg TEXT)");
+    const stmt = this.db.prepare("INSERT INTO _settings VALUES (?, ?, ?)");
     for (const s of settings) {
       stmt.run([s.name, s.role, s.agg]);
     }
@@ -993,9 +549,9 @@ export class BreakdownDatabase {
   loadSettings(): { name: string; role: string; agg: string }[] | null {
     if (!this.db) return null;
     try {
-      const result: ExecResult[] = this.db.exec("SELECT * FROM _settings");
-      if (result.length === 0) return null;
-      return result[0].values.map((row: (string | number | null)[]) => ({
+      const result = this.exec("SELECT * FROM _settings");
+      if (!result.length) return null;
+      return result[0].values.map((row) => ({
         name: String(row[0] ?? ""),
         role: String(row[1] ?? ""),
         agg: String(row[2] ?? ""),
