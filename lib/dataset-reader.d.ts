@@ -23,6 +23,15 @@ declare module "dataset-reader" {
     bins?: Bins | null;
     reason?: string;
     imageBaseUrl?: string;
+    overridden?: boolean;
+    auto?: { role: string; agg?: "SUM" | "AVG" };
+  }
+
+  /** Schema edits from the Open page. */
+  export interface Overrides {
+    columns?: Record<string, { role?: "dimension" | "measure" | "both" | "detail" | "hidden"; agg?: "SUM" | "AVG" }>;
+    order?: string[];
+    card?: { image?: string; title?: string; description?: string };
   }
 
   export interface Analysis {
@@ -36,7 +45,16 @@ declare module "dataset-reader" {
     rowCount: number;
   }
 
-  export function analyzeDataset(rows: Record<string, string>[], options?: { imageBaseUrl?: string }): Analysis;
+  export function analyzeDataset(
+    rows: Record<string, string>[],
+    options?: { imageBaseUrl?: string; overrides?: Overrides }
+  ): Analysis;
+  export function readFile(
+    file: File,
+    options?: { table?: string }
+  ): Promise<{ columns: string[]; rows: Record<string, string>[]; tables?: string[]; source?: string; sql?: string }>;
+  export function loadOverrides(key: string): Overrides;
+  export function saveOverrides(key: string, overrides: Overrides): void;
   export function binIndex(bins: Bins, v: number | null): number;
   export function formatNum(n: number): string;
   export function setWasmUrl(url: string): void;
@@ -46,4 +64,34 @@ declare module "dataset-reader" {
     buffer: ArrayBuffer,
     options?: { table?: string }
   ): Promise<{ columns: string[]; rows: Record<string, string>[]; tables: string[]; source: string; sql?: string }>;
+}
+
+declare module "dataset-reader/reader/open-page.js" {
+  import type { ReactNode, ReactElement } from "react";
+  import type { Analysis, Overrides } from "dataset-reader";
+
+  export interface OpenSource {
+    name?: string;
+    url?: string;
+    sql?: string;
+    table?: string;
+  }
+
+  export function OpenPage(props: {
+    app: "filterpanel" | "breakdown";
+    analysis: Analysis | null;
+    source: OpenSource | null;
+    overrides?: Overrides;
+    loading?: boolean;
+    error?: string | null;
+    onOpenUrl: (url: string, name?: string, imageBaseUrl?: string) => void;
+    onOpenFile: (file: File) => void;
+    onApply: (overrides: Overrides) => void;
+    onExplore: () => void;
+    extraSources?: ReactNode;
+    appSettings?: ReactNode;
+    links?: { label: string; href: string }[];
+    hideSources?: boolean;
+  }): ReactElement;
+  export default OpenPage;
 }

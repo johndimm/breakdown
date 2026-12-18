@@ -1,5 +1,5 @@
 import { analyzeDataset, binIndex } from "dataset-reader";
-import type { Analysis, AnalyzedColumn } from "dataset-reader";
+import type { Analysis, AnalyzedColumn, Overrides } from "dataset-reader";
 
 export interface ColumnInfo {
   name: string;
@@ -116,9 +116,12 @@ export class BreakdownDatabase {
   /**
    * Load rows (string values) after running the shared column analysis.
    */
-  async loadRows(rows: Record<string, string>[], options: { imageBaseUrl?: string; viewSql?: string } = {}) {
+  async loadRows(
+    rows: Record<string, string>[],
+    options: { imageBaseUrl?: string; viewSql?: string; overrides?: Overrides } = {}
+  ) {
     if (rows.length === 0) throw new Error("No rows found");
-    const analysis = analyzeDataset(rows, { imageBaseUrl: options.imageBaseUrl });
+    const analysis = analyzeDataset(rows, { imageBaseUrl: options.imageBaseUrl, overrides: options.overrides });
     this._analysis = analysis;
     this._viewSql = options.viewSql || null;
 
@@ -240,8 +243,15 @@ export class BreakdownDatabase {
       this.db.run(`CREATE INDEX ${q("idx_lr_" + dim)} ON ${listTable(dim)} (rid)`);
     }
 
-    // Dimension order: best first; each list is followed by its _etc companion.
-    scored.sort((a, b) => b.score - a.score);
+    // Dimension order: best first, or the order chosen on the Open page (range
+    // dimensions then go last); each list is followed by its _etc companion.
+    if (options.overrides?.order?.length) {
+      const pos = new Map(analysis.dimensions.map((d, i) => [d, i]));
+      const rank = (s: { name: string; score: number }) => pos.get(s.name) ?? 1e6 - s.score;
+      scored.sort((a, b) => rank(a) - rank(b));
+    } else {
+      scored.sort((a, b) => b.score - a.score);
+    }
     const dimensions: string[] = [];
     for (const s of scored) {
       dimensions.push(s.name);
@@ -453,69 +463,6 @@ export class BreakdownDatabase {
     return Number(result[0].values[0][0]);
   }
 
-  getAllCardinalities(): Record<string, number> {
-    if (!this.db || !this._meta) return {};
-    const cols = this._meta.columns.map((c) => c.name);
-    const selects = cols.map((c) => `COUNT(DISTINCT ${q(c)}) as ${q(c)}`).join(", ");
-    const result = this.exec(`SELECT ${selects} FROM data`);
-    const counts: Record<string, number> = {};
-    if (!result.length) return counts;
-    result[0].columns.forEach((col, i) => {
-      counts[col] = Number(result[0].values[0][i]);
-    });
-    for (const l of this._meta.multiValueColumns) {
-      const r = this.exec(`SELECT COUNT(DISTINCT v) FROM ${listTable(l)}`);
-      if (r.length) counts[l] = Number(r[0].values[0][0]);
-    }
-    return counts;
-  }
-
-  getSampleValues(colName: string, limit: number = 5): string[] {
-    if (!this.db) return [];
-    const sql = this.isList(colName)
-      ? `SELECT v FROM ${listTable(baseOf(colName))} GROUP BY v ORDER BY COUNT(*) DESC LIMIT ${limit}`
-      : `SELECT DISTINCT ${q(colName)} FROM data WHERE ${q(colName)} != '' AND ${q(colName)} IS NOT NULL LIMIT ${limit}`;
-    try {
-      const result = this.exec(sql);
-      if (!result.length) return [];
-      return result[0].values.map((row) => String(row[0] ?? ""));
-    } catch {
-      return [];
-    }
-  }
-
-  convertToMeasure(colName: string): boolean {
-    if (!this.db) return false;
-    try {
-      this.db.run(
-        `UPDATE data SET ${q(colName)} = CASE
-          WHEN ${q(colName)} IS NULL OR TRIM(${q(colName)}) = '' OR ${q(colName)} = 'N/A' THEN NULL
-          ELSE CAST(REPLACE(REPLACE(REPLACE(REPLACE(TRIM(${q(colName)}), '$', ''), ',', ''), ' ', ''), '%', '') AS REAL)
-        END`
-      );
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  updateMeta(meta: DatasetMeta) {
-    this._meta = meta;
-  }
-
-  rawQuery(sql: string): Record<string, string | number>[] {
-    if (!this.db) return [];
-    const result = this.exec(sql);
-    if (!result.length) return [];
-    return result[0].values.map((row) => {
-      const obj: Record<string, string | number> = {};
-      result[0].columns.forEach((col, i) => {
-        obj[col] = (row[i] ?? "") as string | number;
-      });
-      return obj;
-    });
-  }
-
   exportViewCsv(): string {
     if (!this.db) return "";
     const header = this.detailColumns();
@@ -532,32 +479,5 @@ export class BreakdownDatabase {
       );
     }
     return lines.join("\n");
-  }
-
-  saveSettings(settings: { name: string; role: string; agg: string }[], barMeasure: string = "count") {
-    if (!this.db) return;
-    this.db.run("DROP TABLE IF EXISTS _settings");
-    this.db.run("CREATE TABLE _settings (name TEXT PRIMARY KEY, role TEXT, agg TEXT)");
-    const stmt = this.db.prepare("INSERT INTO _settings VALUES (?, ?, ?)");
-    for (const s of settings) {
-      stmt.run([s.name, s.role, s.agg]);
-    }
-    stmt.run(["_bar_measure", barMeasure, ""]);
-    stmt.free();
-  }
-
-  loadSettings(): { name: string; role: string; agg: string }[] | null {
-    if (!this.db) return null;
-    try {
-      const result = this.exec("SELECT * FROM _settings");
-      if (!result.length) return null;
-      return result[0].values.map((row) => ({
-        name: String(row[0] ?? ""),
-        role: String(row[1] ?? ""),
-        agg: String(row[2] ?? ""),
-      }));
-    } catch {
-      return null;
-    }
   }
 }
