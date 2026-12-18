@@ -460,6 +460,29 @@ button:focus {
   text-decoration-style: dotted;
 }
 
+/* A measure only repeats the row's click, so it doesn't look like a link. */
+.report-line .measure-cell:not(.count-cell) {
+  color: #000;
+}
+
+/* The count opens detail, so it stays in sight when the measures run off screen. */
+.report-div .count-col {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background-color: #fff;
+  /* Collapsed borders don't travel with a sticky cell. */
+  box-shadow: inset 1px 0 #aaa;
+}
+
+.report-div th.count-col {
+  background-color: #ddd;
+}
+
+.report-line:hover .count-col {
+  background-color: #f0f0ff;
+}
+
 .detail-expand-row td {
   padding: 0;
   background: #f8f8ff;

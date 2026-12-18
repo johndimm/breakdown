@@ -171,7 +171,7 @@ export default function Report({
             {measures.map((m, i) => (
               <th
                 key={i}
-                className="report-heading"
+                className={`report-heading${m === "count" ? " count-col" : ""}`}
                 onClick={() => sortReport(m)}
               >
                 {(labels[m] || m).replace(/_/g, " ")}
@@ -228,7 +228,7 @@ export default function Report({
                   {measures.map((m, j) => (
                     <td
                       key={j}
-                      className={`measure-cell${m === "count" ? " count-cell" : ""}`}
+                      className={`measure-cell${m === "count" ? " count-cell count-col" : ""}`}
                       onClick={m === "count" ? (e) => toggleDetail(rowValue, e) : undefined}
                     >
                       {row[m] === "" || row[m] == null ? "" : formatNumber(Number(row[m]), measureAgg[m] === "AVG")}
@@ -271,7 +271,7 @@ export default function Report({
               const isAvg = measureAgg[m] === "AVG";
               const val = totals[m] ?? null;
               return (
-                <td key={i} className="measure-cell">
+                <td key={i} className={`measure-cell${m === "count" ? " count-col" : ""}`}>
                   {formatNumber(val, isAvg)}
                 </td>
               );
