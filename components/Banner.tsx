@@ -12,9 +12,8 @@ interface BannerProps {
   onToggleSummary: () => void;
   onGoHome: () => void;
   onGoExplore: () => void;
-  onOpenSettings: () => void;
   hasData: boolean;
-  page: "import" | "settings" | "explore";
+  page: "import" | "explore";
   hideImport?: boolean;
 }
 
@@ -28,7 +27,6 @@ export default function Banner({
   onToggleSummary,
   onGoHome,
   onGoExplore,
-  onOpenSettings,
   hasData,
   page,
   hideImport,
@@ -74,16 +72,7 @@ export default function Banner({
             Explore
           </a>
         )}
-        {hasData && (
-          <a
-            href="#"
-            className={`nav-link ${page === "settings" ? "nav-active" : ""}`}
-            onClick={(e) => { e.preventDefault(); onOpenSettings(); }}
-          >
-            Schema
-          </a>
-        )}
-        {!hideImport && (
+        {(!hideImport || hasData) && (
           <a
             href="#"
             className={`nav-link ${page === "import" ? "nav-active" : ""}`}
