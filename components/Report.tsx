@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useEffect, useState, useMemo, useRef } from "react";
-import { BreakdownDatabase, Filters } from "@/lib/database";
+import React, { useEffect, useLayoutEffect, useState, useRef } from "react";
+import type { Filters } from "@/lib/database";
+import type { BreakdownSource } from "@/lib/source";
 
 function formatNumber(num: number | null, isAvg?: boolean): string {
   if (num == null || !isFinite(num)) return "";
@@ -16,7 +17,7 @@ function formatNumber(num: number | null, isAvg?: boolean): string {
 }
 
 interface ReportProps {
-  db: BreakdownDatabase;
+  db: BreakdownSource;
   groupBy: string;
   measures: string[];
   aggregates: string[];
@@ -54,63 +55,85 @@ export default function Report({
   onAddFilter,
   onDimValuesUpdated,
 }: ReportProps) {
-  const [orderBy, setOrderBy] = useState(ordinal ? "1" : "count");
-  const [sortDir, setSortDir] = useState<"ASC" | "DESC">(ordinal ? "ASC" : "DESC");
-
-  // Ordered dimensions (years, ranges) read best in their natural order.
-  const prevGroupBy = useRef(groupBy);
-  useEffect(() => {
-    if (prevGroupBy.current === groupBy) return;
-    prevGroupBy.current = groupBy;
-    setOrderBy(ordinal ? "1" : "count");
-    setSortDir(ordinal ? "ASC" : "DESC");
-  }, [groupBy, ordinal]);
+  // Ordered dimensions (years, ranges) read best in their natural order, so
+  // a sort the user chose lasts only as long as the dimension it was chosen for.
+  const defaultSort = { orderBy: ordinal ? "1" : "count", sortDir: ordinal ? ("ASC" as const) : ("DESC" as const) };
+  const [sort, setSort] = useState<{ groupBy: string; orderBy: string; sortDir: "ASC" | "DESC" } | null>(null);
+  if (sort && sort.groupBy !== groupBy) setSort(null);
+  const { orderBy, sortDir } = sort?.groupBy === groupBy ? sort : defaultSort;
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [detailRows, setDetailRows] = useState<Record<string, string | number>[]>([]);
   const [detailHeader, setDetailHeader] = useState<string[]>([]);
 
-  const lines = useMemo(() => {
-    const o = prevGroupBy.current === groupBy ? orderBy : ordinal ? "1" : "count";
-    const d = prevGroupBy.current === groupBy ? sortDir : ordinal ? "ASC" : "DESC";
-    return db.breakdown(groupBy, aggregates, filters, search, o, d);
-  }, [db, groupBy, aggregates, filters, search, orderBy, sortDir, ordinal]);
+  // groupBy is kept with the rows: it changes before the new rows arrive.
+  const [result, setResult] = useState<{
+    groupBy: string;
+    lines: Record<string, string | number>[];
+    totals: Record<string, number | null>;
+  } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [queryError, setQueryError] = useState("");
+  const detailRequest = useRef(0);
 
-  const totals = useMemo(
-    () => db.totals(aggregates, filters, search, groupBy),
-    [db, aggregates, filters, search, groupBy]
-  );
-  const filterKey = JSON.stringify(filters) + "|" + search;
+  useLayoutEffect(() => {
+    let current = true;
+    // Only dim the report if the query is slow enough to notice.
+    const timer = setTimeout(() => setBusy(true), 200);
+    detailRequest.current++;
+    setExpandedRow(null);
+    (async () => {
+      try {
+        const [lines, totals] = await Promise.all([
+          db.breakdown(groupBy, aggregates, filters, search, orderBy, sortDir),
+          db.totals(aggregates, filters, search, groupBy),
+        ]);
+        if (!current) return;
+        setResult({ groupBy, lines, totals });
+        setQueryError("");
+      } catch (err: unknown) {
+        if (current) setQueryError(err instanceof Error ? err.message : String(err));
+      } finally {
+        clearTimeout(timer);
+        if (current) setBusy(false);
+      }
+    })();
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [db, groupBy, aggregates, filters, search, orderBy, sortDir]);
 
-  const prevQueryKey = useRef("");
   useEffect(() => {
-    const key = `${groupBy}|${filterKey}|${orderBy}|${sortDir}`;
-    if (key !== prevQueryKey.current) {
-      prevQueryKey.current = key;
-      setExpandedRow(null);
-      const dimVals = lines.map((r) => String(r[groupBy]));
-      onDimValuesUpdated(groupBy, dimVals);
-    }
-  }, [groupBy, filterKey, orderBy, sortDir, lines, onDimValuesUpdated]);
+    if (result) onDimValuesUpdated(result.groupBy, result.lines.map((r) => String(r[result.groupBy])));
+  }, [result, onDimValuesUpdated]);
 
-  function toggleDetail(value: string, e: React.MouseEvent) {
+  async function toggleDetail(value: string, e: React.MouseEvent) {
     e.stopPropagation();
+    const request = ++detailRequest.current;
     if (expandedRow === value) {
       setExpandedRow(null);
       return;
     }
-    const result = db.getDetail({ ...filters, [groupBy]: value }, search, "", "ASC", 100);
-    setDetailHeader(result.header);
-    setDetailRows(result.rows);
-    setExpandedRow(value);
+    try {
+      const detail = await db.getDetail({ ...filters, [shownGroupBy]: value }, search, "", "ASC", 100);
+      if (request !== detailRequest.current) return;
+      setDetailHeader(detail.header);
+      setDetailRows(detail.rows);
+      setExpandedRow(value);
+    } catch (err: unknown) {
+      if (request === detailRequest.current) setQueryError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   function sortReport(measure: string) {
     const sameMeasure = measure === orderBy;
     const newDir = sameMeasure && sortDir === "DESC" ? "ASC" : "DESC";
-    setOrderBy(measure);
-    setSortDir(newDir);
+    setSort({ groupBy, orderBy: measure, sortDir: newDir });
   }
 
+  if (queryError) return <p className="server-error" role="alert">{queryError}</p>;
+  if (!result) return busy ? <p className="server-hint" role="status">Running query…</p> : null;
+  const { lines, totals, groupBy: shownGroupBy } = result;
   if (lines.length === 0) return null;
 
   // Compute min/max for bar chart scaling
@@ -131,7 +154,7 @@ export default function Report({
   const downArrow = "▾";
 
   return (
-    <div className="report-div">
+    <div className={`report-div${busy ? " report-busy" : ""}`} aria-busy={busy}>
       <table>
         <thead>
           <tr>
@@ -140,7 +163,7 @@ export default function Report({
               style={{ minWidth: 200 }}
               onClick={() => sortReport("1")}
             >
-              {(labels[groupBy] || groupBy).replace(/_/g, " ")}{" "}
+              {(labels[shownGroupBy] || shownGroupBy).replace(/_/g, " ")}{" "}
               {(orderBy === "1" || orderBy === groupBy) &&
                 (sortDir === "ASC" ? upArrow : downArrow)}
             </th>
@@ -173,7 +196,7 @@ export default function Report({
             const pcMaxPos = pos + neg > 0 ? (100 * pos) / (pos + neg) : 50;
             const pcMaxNeg = 100 - pcMaxPos;
 
-            const rowValue = String(row[groupBy]);
+            const rowValue = String(row[shownGroupBy]);
             const isExpanded = expandedRow === rowValue;
             const colSpan = measures.length + 2;
 
@@ -182,7 +205,7 @@ export default function Report({
                 <tr
                   className="report-line"
                   onClick={() =>
-                    onAddFilter(groupBy, rowValue)
+                    onAddFilter(shownGroupBy, rowValue)
                   }
                 >
                   <td>{rowValue === "" ? <span className="blank-value">(blank)</span> : rowValue}</td>

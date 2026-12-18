@@ -527,6 +527,7 @@ button:focus {
 .app-footer a:hover {
   color: #221177;
 }
+  /* Dimensions across the top: the default, and the only layout on a phone. */
   .content {
     flex-direction: column;
   }
@@ -556,4 +557,96 @@ button:focus {
 .blank-value {
   font-style: italic;
   opacity: 0.6;
+}
+
+/* The left-panel setting. */
+@media (min-width: 701px) {
+  .content.layout-left {
+    flex-direction: row;
+  }
+  .layout-left .dimensions-div {
+    display: block;
+    flex-shrink: 0;
+    max-width: 300px;
+    max-height: none;
+    border-right: 1px solid #ddd;
+    border-bottom: none;
+  }
+}
+
+.summary-note {
+  padding: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #777;
+  overflow-wrap: anywhere;
+}
+
+fieldset.mysql-form {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.server-hint {
+  font-size: 12px;
+  color: #666;
+  margin: 6px 0;
+}
+
+.server-error {
+  color: #b00020;
+  font-size: 13px;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+
+.server-setup {
+  margin-top: 14px;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.server-setup p {
+  margin: 8px 0;
+}
+
+.server-setup h4 {
+  margin: 14px 0 4px;
+}
+
+.server-columns {
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid #ddd;
+}
+
+.server-columns th,
+.server-columns td {
+  padding: 3px 8px;
+  text-align: left;
+}
+
+.server-columns td.server-number {
+  text-align: right;
+}
+
+.server-sql {
+  max-height: 320px;
+  overflow: auto;
+  padding: 8px;
+  margin: 8px 0;
+  background: #f6f6f8;
+  font-size: 12px;
+  text-align: left;
+}
+
+.server-command {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.report-busy {
+  opacity: 0.5;
 }

@@ -3,8 +3,8 @@
   "version": "2.0.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "cp node_modules/sql.js/dist/sql-wasm.wasm public/sql-wasm.wasm && next build",
+    "dev": "BREAKDOWN_LOCAL_SQL=1 next dev -H 127.0.0.1",
+    "build": "rm -rf .next/cache/webpack && cp node_modules/sql.js/dist/sql-wasm.wasm public/sql-wasm.wasm && next build",
     "start": "next start",
     "postinstall": "mkdir -p public && cp node_modules/sql.js/dist/sql-wasm.wasm public/sql-wasm.wasm",
     "build:datasette": "esbuild datasette-entry.tsx --bundle --global-name=BreakdownApp --outfile=../datasette-breakdown/datasette_breakdown/static/breakdown.js --sourcemap --minify"
@@ -14,6 +14,7 @@
     "mysql2": "^3.25.0",
     "next": "^15.1.0",
     "papaparse": "^5.4.1",
+    "pg": "^8.23.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "sql.js": "^1.11.0"
@@ -21,6 +22,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/papaparse": "^5.3.15",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "esbuild": "^0.28.2",

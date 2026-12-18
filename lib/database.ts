@@ -1,5 +1,6 @@
 import { analyzeDataset, binIndex } from "dataset-reader";
 import type { Analysis, AnalyzedColumn, Overrides } from "dataset-reader";
+import type { BreakdownSource } from "./source";
 
 export interface ColumnInfo {
   name: string;
@@ -31,6 +32,14 @@ export interface DatasetMeta {
   rollups: Record<string, string>;
   /** Display names, e.g. "runtime (min)". */
   labels: Record<string, string>;
+  /** Set when a summary table drives the display (large fact tables). */
+  summary: SummaryInfo | null;
+}
+
+export interface SummaryInfo {
+  rows: number;
+  /** Dimensions left out to keep the summary small. */
+  removed: string[];
 }
 
 export type Filters = Record<string, string>;
@@ -67,9 +76,38 @@ async function getSqlJs() {
 
 const q = (name: string) => `"${String(name).replace(/"/g, '""')}"`;
 const lit = (v: string) => `'${String(v).replace(/'/g, "''")}'`;
-const listTable = (dim: string) => q(`list__${dim}`);
+
+/** A table the display queries can run on: the fact table or a summary of it. */
+interface Source {
+  table: string;
+  listTable: (dim: string) => string;
+  /** Summary rows stand for many fact rows, so they are aggregated differently. */
+  isSummary: boolean;
+}
+
+const source = (table: string, listPrefix: string, isSummary: boolean): Source => ({
+  table,
+  listTable: (dim) => q(`${listPrefix}${dim}`),
+  isSummary,
+});
+
+const FACT = source("data", "list__", false);
+const SUMMARY = source("summary", "summary_list__", true);
+// The summary of the rows that match the current search.
+const SEARCHED = source("searched", "searched_list__", true);
 
 export const ETC = "_etc";
+
+// Dimensions with more distinct values than this are hidden until the
+// selection narrows them down.
+export const MAX_DIMENSION_CARDINALITY = 500;
+
+// Fact tables with more rows than this get a summary table.
+const LARGE_FACT_ROWS = 100_000;
+// Dimensions are left out of the summary as needed to stay within this size.
+const MAX_SUMMARY_ROWS = 50_000;
+// The first dimensions in display order get the first claim on that space.
+const PRIORITY_DIMS = 3;
 
 // Range dimensions are made for at most this many measures (the first ones).
 const MAX_RANGE_DIMS = 6;
@@ -78,12 +116,14 @@ export function baseOf(dim: string): string {
   return dim.endsWith(ETC) ? dim.slice(0, -ETC.length) : dim;
 }
 
-export class BreakdownDatabase {
+export class BreakdownDatabase implements BreakdownSource {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private db: any = null;
   private _meta: DatasetMeta | null = null;
   private _viewSql: string | null = null;
   private _analysis: Analysis | null = null;
+  private summarized = false;
+  private searchedFor: string | null = null;
 
   get meta(): DatasetMeta | null {
     return this._meta;
@@ -127,6 +167,8 @@ export class BreakdownDatabase {
 
     const SQL = await getSqlJs();
     this.db = new SQL.Database();
+    this.summarized = false;
+    this.searchedFor = null;
 
     const cols = analysis.columns.filter((c) => c.role !== "hidden");
     const columns: ColumnInfo[] = [];
@@ -224,8 +266,8 @@ export class BreakdownDatabase {
 
     // List side tables: one row per (row, item)
     for (const dim of lists) {
-      this.db.run(`CREATE TABLE ${listTable(dim)} (rid INTEGER, v TEXT)`);
-      const ls = this.db.prepare(`INSERT INTO ${listTable(dim)} VALUES (?, ?)`);
+      this.db.run(`CREATE TABLE ${FACT.listTable(dim)} (rid INTEGER, v TEXT)`);
+      const ls = this.db.prepare(`INSERT INTO ${FACT.listTable(dim)} VALUES (?, ?)`);
       for (let i = 0; i < N; i++) {
         const cell = String(analysis.rows[i][dim] ?? "");
         if (!cell) continue;
@@ -239,8 +281,7 @@ export class BreakdownDatabase {
       if (!lists.has(s.name)) this.db.run(`CREATE INDEX ${q("idx_" + s.name)} ON data (${q(s.name)})`);
     }
     for (const dim of lists) {
-      this.db.run(`CREATE INDEX ${q("idx_lv_" + dim)} ON ${listTable(dim)} (v, rid)`);
-      this.db.run(`CREATE INDEX ${q("idx_lr_" + dim)} ON ${listTable(dim)} (rid)`);
+      this.indexList(FACT, dim);
     }
 
     // Dimension order: best first, or the order chosen on the Open page (range
@@ -274,14 +315,148 @@ export class BreakdownDatabase {
       sortKeys,
       rollups,
       labels,
+      summary: null,
     };
+    if (N > LARGE_FACT_ROWS) this.summarize(!!options.overrides?.order?.length);
+  }
+
+  private indexList(src: Source, dim: string) {
+    const name = `${src.table}.${dim}`;
+    this.db.run(`CREATE INDEX ${q(name + ".v")} ON ${src.listTable(dim)} (v, rid)`);
+    this.db.run(`CREATE INDEX ${q(name + ".rid")} ON ${src.listTable(dim)} (rid)`);
+  }
+
+  // ---------- summary table ----------
+
+  private scalar(sql: string): number {
+    return Number(this.exec(sql)[0].values[0][0]);
+  }
+
+  /**
+   * Choose the dimensions to summarize by. The top few dimensions are tried
+   * first, then the others from fewest to most values (ranges and very large
+   * dimensions last), so that as many as possible fit.
+   */
+  private chooseDimensions(userOrdered: boolean): string[] {
+    const meta = this._meta!;
+    const dims = meta.dimensions.filter((d) => !this.isEtc(d));
+    const size: Record<string, number> = {};
+    const hiddenAtStart = new Set<string>();
+    for (const d of dims) {
+      size[d] = this.scalar(`SELECT COUNT(DISTINCT ${q(d)}) FROM data`);
+      // A list is grouped by whole cells but displayed by item.
+      const shown = this.isList(d) ? this.scalar(`SELECT COUNT(DISTINCT v) FROM ${FACT.listTable(d)}`) : size[d];
+      if (shown > MAX_DIMENSION_CARDINALITY) hiddenAtStart.add(d);
+    }
+    const first = (userOrdered ? dims : dims.filter((d) => !hiddenAtStart.has(d))).slice(0, PRIORITY_DIMS);
+    const tier = (d: string) => (hiddenAtStart.has(d) ? 2 : meta.sortKeys[d] ? 1 : 0);
+    const others = dims.filter((d) => !first.includes(d)).sort((a, b) => tier(a) - tier(b) || size[a] - size[b]);
+
+    // DISTINCT with LIMIT stops at the first combination over the limit.
+    const fits = (group: string[]) =>
+      this.scalar(
+        `SELECT COUNT(*) FROM (SELECT DISTINCT ${group.map(q).join(", ")} FROM data LIMIT ${MAX_SUMMARY_ROWS + 1})`
+      ) <= MAX_SUMMARY_ROWS;
+
+    // Adding a dimension never reduces the group count, so a batch that fits can
+    // be taken whole; one that doesn't is halved. The result is the same as
+    // trying one dimension at a time, with fewer scans of the fact table.
+    const kept: string[] = [];
+    const take = (batch: string[]) => {
+      if (!batch.length) return;
+      if (fits([...kept, ...batch])) {
+        kept.push(...batch);
+      } else if (batch.length > 1) {
+        const mid = Math.ceil(batch.length / 2);
+        take(batch.slice(0, mid));
+        take(batch.slice(mid));
+      }
+    };
+    take([...first, ...others]);
+    return kept.some((d) => size[d] > 1) ? kept : [];
+  }
+
+  private summarize(userOrdered: boolean) {
+    const meta = this._meta!;
+    const kept = new Set(this.chooseDimensions(userOrdered));
+    if (!kept.size) return; // nothing fits, so keep using the fact table
+    const isKept = (d: string) => kept.has(this.isEtc(d) ? baseOf(d) : d);
+
+    const removed = meta.dimensions.filter((d) => !this.isEtc(d) && !isKept(d));
+    meta.dimensions = meta.dimensions.filter(isKept);
+    this.createSummary(SUMMARY);
+    meta.summary = { rows: this.scalar(`SELECT COUNT(*) FROM ${SUMMARY.table}`), removed };
+    this.summarized = true;
+  }
+
+  /** GROUP BY all the summary's dimensions, with every measure. */
+  private createSummary(dest: Source, search = "") {
+    const meta = this._meta!;
+    const dims = meta.dimensions.filter((d) => !this.isEtc(d));
+    const select = dims.map(q);
+    for (const d of dims) {
+      const key = meta.sortKeys[d];
+      if (key) select.push(`MIN(${q(key)}) AS ${q(key)}`);
+    }
+    // An average can't be re-aggregated, but its sum and count can.
+    meta.measures.forEach((m, i) => {
+      if (m === "count") return;
+      select.push(`SUM(${this.measureExpr(m)}) AS __s${i}`);
+      if (meta.measureAgg[m] === "AVG") select.push(`COUNT(${this.measureExpr(m)}) AS __n${i}`);
+    });
+    select.push(`COUNT(*) AS __count`);
+
+    // A rollup dimension that was left out can only ever show its "All" rows.
+    const where = Object.entries(meta.rollups)
+      .filter(([d]) => !dims.includes(d))
+      .map(([d, all]) => `${q(d)} = ${lit(all)}`);
+    const sp = this.searchPredicate(search);
+    if (sp) where.push(sp);
+
+    this.db.run(`DROP TABLE IF EXISTS ${dest.table}`);
+    this.db.run(
+      `CREATE TABLE ${dest.table} AS SELECT ${select.join(", ")} FROM data
+       ${where.length ? `WHERE ${where.join(" AND ")}` : ""} GROUP BY ${dims.map(q).join(", ")}`
+    );
+
+    for (const d of dims) {
+      if (!this.isList(d)) {
+        this.db.run(`CREATE INDEX ${q(`${dest.table}.${d}`)} ON ${dest.table} (${q(d)})`);
+        continue;
+      }
+      // Equal cells have equal items, so one fact row per cell supplies them.
+      this.db.run(`DROP TABLE IF EXISTS ${dest.listTable(d)}`);
+      this.db.run(`CREATE TABLE ${dest.listTable(d)} (rid INTEGER, v TEXT)`);
+      this.db.run(
+        `INSERT INTO ${dest.listTable(d)}
+         SELECT s.rowid, l.v FROM ${dest.table} s
+         JOIN (SELECT ${q(d)} AS cell, MIN(rowid) AS fact_rid FROM data GROUP BY ${q(d)}) c ON c.cell = s.${q(d)}
+         JOIN ${FACT.listTable(d)} l ON l.rid = c.fact_rid`
+      );
+      this.indexList(dest, d);
+    }
+  }
+
+  /**
+   * The table behind the display. Search looks at every text column, including
+   * those not in the summary, so each new search summarizes its matching rows.
+   */
+  private displaySource(search: string): Source {
+    if (!this.summarized) return FACT;
+    if (!search) return SUMMARY;
+    if (search !== this.searchedFor) {
+      this.searchedFor = null;
+      this.createSummary(SEARCHED, search);
+      this.searchedFor = search;
+    }
+    return SEARCHED;
   }
 
   // ---------- WHERE clauses ----------
 
-  private filterPredicate(dim: string, value: string): string {
+  private filterPredicate(src: Source, dim: string, value: string): string {
     if (this.isList(dim)) {
-      return `data.rowid IN (SELECT rid FROM ${listTable(baseOf(dim))} WHERE v = ${lit(value)})`;
+      return `${src.table}.rowid IN (SELECT rid FROM ${src.listTable(baseOf(dim))} WHERE v = ${lit(value)})`;
     }
     if (value === "") return `(${q(dim)} = '' OR ${q(dim)} IS NULL)`;
     return `${q(dim)} = ${lit(value)}`;
@@ -301,19 +476,20 @@ export class BreakdownDatabase {
    * selected a value or the dimension is being grouped/counted (then the
    * rollup row is excluded so totals are not double counted).
    */
-  where(filters: Filters, search = "", groupBy: string | null = null, skipDim: string | null = null): string {
+  private where(src: Source, filters: Filters, search = "", groupBy: string | null = null): string {
     const parts: string[] = [];
     for (const [dim, val] of Object.entries(filters)) {
-      if (dim === skipDim) continue;
-      parts.push(this.filterPredicate(dim, val));
+      parts.push(this.filterPredicate(src, dim, val));
     }
     const rollups = this._meta?.rollups || {};
     for (const [dim, val] of Object.entries(rollups)) {
       if (filters[dim] != null) continue;
+      if (src.isSummary && !this._meta!.dimensions.includes(dim)) continue; // applied when it was built
       if (dim === groupBy) parts.push(`${q(dim)} <> ${lit(val)}`);
       else parts.push(`${q(dim)} = ${lit(val)}`);
     }
-    const sp = this.searchPredicate(search);
+    // A summary is already limited to the rows matching the search.
+    const sp = src.isSummary ? "" : this.searchPredicate(search);
     if (sp) parts.push(sp);
     return parts.join(" AND ");
   }
@@ -328,15 +504,16 @@ export class BreakdownDatabase {
   /** Number of distinct values of each dimension within the selection. */
   queryCounts(dimensions: string[], filters: Filters, search = ""): Record<string, number> {
     if (!this.db || dimensions.length === 0) return {};
+    const src = this.displaySource(search);
     const parts = dimensions.map((d, i) => {
-      const w = this.where(filters, search, d);
+      const w = this.where(src, filters, search, d);
       const W = w ? ` WHERE ${w}` : "";
       if (this.isList(d)) {
         const exclude = this.isEtc(d) ? this.selectedListValues(d, filters) : [];
         const ex = exclude.length ? ` AND l.v NOT IN (${exclude.map(lit).join(", ")})` : "";
-        return `(SELECT COUNT(DISTINCT l.v) FROM ${listTable(baseOf(d))} l WHERE l.rid IN (SELECT data.rowid FROM data${W})${ex}) AS c${i}`;
+        return `(SELECT COUNT(DISTINCT l.v) FROM ${src.listTable(baseOf(d))} l WHERE l.rid IN (SELECT ${src.table}.rowid FROM ${src.table}${W})${ex}) AS c${i}`;
       }
-      return `(SELECT COUNT(DISTINCT ${q(d)}) FROM data${W}) AS c${i}`;
+      return `(SELECT COUNT(DISTINCT ${q(d)}) FROM ${src.table}${W}) AS c${i}`;
     });
     const result = this.exec(`SELECT ${parts.join(", ")}`);
     const counts: Record<string, number> = {};
@@ -347,11 +524,26 @@ export class BreakdownDatabase {
     return counts;
   }
 
-  private aggExpr(m: string): string {
-    const agg = this._meta?.measureAgg[m] || "SUM";
+  private measureExpr(m: string): string {
     // Ordinal dimensions that double as measures are stored as text.
     const col = this._meta?.numericDims.has(m) ? `CAST(NULLIF(${q(m)}, '') AS REAL)` : q(m);
-    return `${agg}(${col})`;
+    return col;
+  }
+
+  private aggExpr(src: Source, m: string): string {
+    const agg = this._meta?.measureAgg[m] || "SUM";
+    if (!src.isSummary) return `${agg}(${this.measureExpr(m)})`;
+    const i = this._meta!.measures.indexOf(m);
+    // Adding up partial sums leaves noise in the last digit (0.73749999999999993
+    // for 0.7375), which changes rounding and breaks ties when sorting. Keep 15
+    // significant digits; for sums, also drop what is left of a cancelled zero.
+    // (CAST because sums of integers would otherwise use integer division.)
+    const x = agg === "AVG" ? `CAST(SUM(__s${i}) AS REAL) / SUM(__n${i})` : `ROUND(SUM(__s${i}), 10)`;
+    return `CASE WHEN SUM(__s${i}) IS NULL THEN NULL ELSE CAST(printf('%.15g', ${x}) AS REAL) END`;
+  }
+
+  private countExpr(src: Source): string {
+    return src.isSummary ? "COALESCE(SUM(__count), 0)" : "COUNT(*)";
   }
 
   breakdown(
@@ -363,8 +555,10 @@ export class BreakdownDatabase {
     sortDir: string
   ): Record<string, string | number>[] {
     if (!this.db || !this._meta) return [];
-    const w = this.where(filters, search, groupBy);
-    const aggParts = aggregates.map((a) => `${this.aggExpr(a)} AS ${q(a)}`);
+    const src = this.displaySource(search);
+    const w = this.where(src, filters, search, groupBy);
+    const aggParts = aggregates.map((a) => `${this.aggExpr(src, a)} AS ${q(a)}`);
+    aggParts.push(`${this.countExpr(src)} AS "count"`);
     const meta = this._meta;
 
     let sortExpr: string;
@@ -382,12 +576,12 @@ export class BreakdownDatabase {
       const exclude = this.isEtc(groupBy) ? this.selectedListValues(groupBy, filters) : [];
       const ex = exclude.length ? `l.v NOT IN (${exclude.map(lit).join(", ")})` : "";
       const where = [w, ex].filter(Boolean).join(" AND ");
-      sql = `SELECT l.v AS g, ${[...aggParts, `COUNT(*) AS "count"`].join(", ")}
-             FROM data JOIN ${listTable(baseOf(groupBy))} l ON l.rid = data.rowid
+      sql = `SELECT l.v AS g, ${aggParts.join(", ")}
+             FROM ${src.table} JOIN ${src.listTable(baseOf(groupBy))} l ON l.rid = ${src.table}.rowid
              ${where ? `WHERE ${where}` : ""} GROUP BY l.v ORDER BY ${order}, "count" DESC`;
     } else {
-      sql = `SELECT ${q(groupBy)} AS g, ${[...aggParts, `COUNT(*) AS "count"`].join(", ")}
-             FROM data ${w ? `WHERE ${w}` : ""} GROUP BY ${q(groupBy)}
+      sql = `SELECT ${q(groupBy)} AS g, ${aggParts.join(", ")}
+             FROM ${src.table} ${w ? `WHERE ${w}` : ""} GROUP BY ${q(groupBy)}
              ORDER BY (g IS NULL OR g = '') ASC, ${order}, "count" DESC`;
     }
     const result = this.exec(sql);
@@ -405,9 +599,10 @@ export class BreakdownDatabase {
   /** True totals for the selection (AVG is weighted by rows, not by groups). */
   totals(aggregates: string[], filters: Filters, search: string, groupBy: string | null): Record<string, number | null> {
     if (!this.db) return {};
-    const w = this.where(filters, search, groupBy);
-    const parts = [...aggregates.map((a) => `${this.aggExpr(a)} AS ${q(a)}`), `COUNT(*) AS "count"`];
-    const result = this.exec(`SELECT ${parts.join(", ")} FROM data ${w ? `WHERE ${w}` : ""}`);
+    const src = this.displaySource(search);
+    const w = this.where(src, filters, search, groupBy);
+    const parts = [...aggregates.map((a) => `${this.aggExpr(src, a)} AS ${q(a)}`), `${this.countExpr(src)} AS "count"`];
+    const result = this.exec(`SELECT ${parts.join(", ")} FROM ${src.table} ${w ? `WHERE ${w}` : ""}`);
     const out: Record<string, number | null> = {};
     if (!result.length) return out;
     result[0].columns.forEach((c, i) => {
@@ -432,7 +627,7 @@ export class BreakdownDatabase {
   ): { header: string[]; rows: Record<string, string | number>[] } {
     if (!this.db || !this._meta) return { header: [], rows: [] };
     const header = this.detailColumns();
-    const w = this.where(filters, search, null);
+    const w = this.where(FACT, filters, search, null);
     const orderClause = orderBy && header.includes(orderBy) ? ` ORDER BY ${q(orderBy)} ${sortDir}` : "";
     const sql = `SELECT ${header.map(q).join(", ")} FROM data${w ? ` WHERE ${w}` : ""}${orderClause} LIMIT ${limit}`;
     const result = this.exec(sql);
@@ -457,8 +652,9 @@ export class BreakdownDatabase {
 
   getTotalRows(filters: Filters = {}, search = ""): number {
     if (!this.db) return 0;
-    const w = this.where(filters, search, null);
-    const result = this.exec(`SELECT COUNT(*) FROM data${w ? ` WHERE ${w}` : ""}`);
+    const src = this.displaySource(search);
+    const w = this.where(src, filters, search, null);
+    const result = this.exec(`SELECT ${this.countExpr(src)} FROM ${src.table}${w ? ` WHERE ${w}` : ""}`);
     if (!result.length) return 0;
     return Number(result[0].values[0][0]);
   }
