@@ -5,16 +5,19 @@ import Papa from "papaparse";
 import { parseSQLite, setWasmUrl, detectFormat, readFile, loadOverrides, saveOverrides } from "dataset-reader";
 import type { Overrides } from "dataset-reader";
 import { OpenPage } from "dataset-reader/reader/open-page.js";
-import { BreakdownDatabase, DatasetMeta, Filters, ETC, baseOf, getWasmUrl } from "@/lib/database";
+import { BreakdownDatabase, DatasetMeta, Filters, ETC, MAX_DIMENSION_CARDINALITY, baseOf, getWasmUrl } from "@/lib/database";
+import type { BreakdownSource } from "@/lib/source";
+import { ServerDatabase } from "@/lib/server-database";
+import { MAX_DETAIL_ROWS } from "@/lib/sql";
 import Banner from "./Banner";
+import ServerSource, { EMPTY_SERVER_FORM } from "./ServerSource";
 import Dimension from "./Dimension";
 import Report from "./Report";
 import Detail from "./Detail";
 import Footer from "./Footer";
 
-// Dimensions with more distinct values than this are hidden until the
-// selection narrows them down.
-const MAX_DIMENSION_CARDINALITY = 500;
+type Layout = "top" | "left";
+const LAYOUT_KEY = "breakdown:layout";
 
 function isVisible(meta: DatasetMeta, dim: string, counts: Record<string, number>, filters: Filters, groupBy: string) {
   if (filters[dim] != null) return true;
@@ -47,7 +50,13 @@ interface BreakdownProps {
 }
 
 export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDbUrl, title: initialTitle, viewSql, hideImport }: BreakdownProps) {
+  // Files and URLs are loaded into browser SQLite; server databases are queried in place.
   const dbRef = useRef<BreakdownDatabase>(new BreakdownDatabase());
+  const [db, setDb] = useState<BreakdownSource>(dbRef.current);
+  const [totalRows, setTotalRows] = useState(0);
+  const [queryError, setQueryError] = useState("");
+  // Number of the latest click, so a slower, older one can't overwrite it.
+  const clickRef = useRef(0);
   const [meta, setMeta] = useState<DatasetMeta | null>(null);
   const [loading, setLoading] = useState(!!(csvUrl || directCsvUrl || directDbUrl));
   const [error, setError] = useState<string | null>(null);
@@ -68,29 +77,38 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
   const [searchText, setSearchText] = useState("");
   const [activeSearch, setActiveSearch] = useState("");
 
-  // MySQL connection
-  const [mysqlForm, setMysqlForm] = useState({
-    host: "localhost",
-    port: "3306",
-    user: "",
-    password: "",
-    database: "",
-    query: "",
-  });
+  const [serverForm, setServerForm] = useState(EMPTY_SERVER_FORM);
 
-  const refreshCounts = useCallback(
-    (dimensions: string[]) => {
-      const newCounts = dbRef.current.queryCounts(dimensions, filters, activeSearch);
-      setCounts(newCounts);
-      return newCounts;
-    },
-    [filters, activeSearch]
-  );
+  // Where the dimensions go. A setting of this browser, not of the dataset.
+  const [layout, setLayout] = useState<Layout>("top");
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(LAYOUT_KEY) === "left") setLayout("left");
+    } catch {
+      // No storage: use the default.
+    }
+  }, []);
 
-  const resetForNewData = useCallback(() => {
-    const newMeta = dbRef.current.meta;
+  function changeLayout(next: Layout) {
+    setLayout(next);
+    try {
+      localStorage.setItem(LAYOUT_KEY, next);
+    } catch {
+      // No storage: the choice lasts until the page is reloaded.
+    }
+  }
+
+  const resetForNewData = useCallback(async (next: BreakdownSource) => {
+    const newMeta = next.meta;
     if (!newMeta) throw new Error("No data found");
-    const initialCounts = dbRef.current.queryCounts(newMeta.dimensions, {}, "");
+    const [initialCounts, total] = await Promise.all([
+      next.queryCounts(newMeta.dimensions, {}, ""),
+      next.getTotalRows({}, ""),
+    ]);
+    clickRef.current++;
+    setDb(next);
+    setTotalRows(total);
+    setQueryError("");
     setCounts(initialCounts);
     setMeta(newMeta);
     setGroupBy(bestGroupBy(newMeta, initialCounts, {}) || newMeta.dimensions[0] || "");
@@ -113,7 +131,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
       setSource(s);
       setOverrides(ov);
       await dbRef.current.loadRows(rows, { imageBaseUrl, viewSql: sourceSql, overrides: ov });
-      resetForNewData();
+      await resetForNewData(dbRef.current);
     },
     [imageBaseUrl, resetForNewData]
   );
@@ -127,7 +145,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
     setLoading(true);
     try {
       await dbRef.current.loadRows(raw.rows, { imageBaseUrl, viewSql: raw.sql, overrides: ov });
-      resetForNewData();
+      await resetForNewData(dbRef.current);
     } catch (err: unknown) {
       setError("Error applying changes: " + (err instanceof Error ? err.message : String(err)));
     } finally {
@@ -206,38 +224,63 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
   // Refresh counts when the selection changes, and move groupBy if it no longer makes sense.
   useEffect(() => {
     if (!meta) return;
-    const newCounts = refreshCounts(meta.dimensions);
-    const c = newCounts[groupBy] || 0;
-    const ok = groupBy && (filters[groupBy] != null || (c > 1 && c <= MAX_DIMENSION_CARDINALITY));
-    if (!ok) {
-      const next = bestGroupBy(meta, newCounts, filters);
-      if (next && next !== groupBy) setGroupBy(next);
-    }
-  }, [meta, filters, activeSearch, refreshCounts, groupBy]);
-
-  function addFilter(dim: string, value: string) {
-    const nextFilters = { ...filters, [dim]: value };
-    if (!dimValues[dim] || !dimValues[dim].includes(value)) {
-      const vals = dbRef.current.getDistinctValues(dim, { ...filters, [dim]: undefined as unknown as string }, activeSearch);
-      setDimValues((prev) => ({ ...prev, [dim]: vals }));
-    }
-    setFilters(nextFilters);
-    setLastFilter(dim);
-
-    // Selecting a value of the grouped dimension: move on to another dimension.
-    if (dim === groupBy && meta) {
-      const newCounts = dbRef.current.queryCounts(meta.dimensions, nextFilters, activeSearch);
-      const etcDim = baseOf(dim) + ETC;
-      if (meta.multiValueColumns.has(baseOf(dim)) && nextFilters[etcDim] == null && (newCounts[etcDim] || 0) > 1) {
-        setGroupBy(etcDim);
-      } else {
-        const best = bestGroupBy(meta, newCounts, nextFilters, dim);
-        if (best) setGroupBy(best);
+    let current = true;
+    (async () => {
+      try {
+        const newCounts = await db.queryCounts(meta.dimensions, filters, activeSearch);
+        if (!current) return;
+        setQueryError("");
+        setCounts(newCounts);
+        setGroupBy((g) => {
+          const c = newCounts[g] || 0;
+          const ok = g && (filters[g] != null || (c > 1 && c <= MAX_DIMENSION_CARDINALITY));
+          return ok ? g : bestGroupBy(meta, newCounts, filters) || g;
+        });
+      } catch (err: unknown) {
+        if (current) setQueryError(err instanceof Error ? err.message : String(err));
       }
+    })();
+    return () => {
+      current = false;
+    };
+  }, [db, meta, filters, activeSearch]);
+
+  async function addFilter(dim: string, value: string) {
+    const click = ++clickRef.current;
+    const nextFilters = { ...filters, [dim]: value };
+    try {
+      let values: string[] | null = null;
+      if (!dimValues[dim]?.includes(value)) {
+        const others = { ...filters };
+        delete others[dim];
+        values = await db.getDistinctValues(dim, others, activeSearch);
+      }
+      // Selecting a value of the grouped dimension: move on to another dimension.
+      let nextGroupBy = "";
+      if (dim === groupBy && meta) {
+        const newCounts = await db.queryCounts(meta.dimensions, nextFilters, activeSearch);
+        const etcDim = baseOf(dim) + ETC;
+        if (meta.multiValueColumns.has(baseOf(dim)) && nextFilters[etcDim] == null && (newCounts[etcDim] || 0) > 1) {
+          nextGroupBy = etcDim;
+        } else {
+          nextGroupBy = bestGroupBy(meta, newCounts, nextFilters, dim);
+        }
+      }
+      if (click !== clickRef.current) return;
+      if (values) {
+        const vals = values;
+        setDimValues((prev) => ({ ...prev, [dim]: vals }));
+      }
+      setFilters(nextFilters);
+      setLastFilter(dim);
+      if (nextGroupBy) setGroupBy(nextGroupBy);
+    } catch (err: unknown) {
+      if (click === clickRef.current) setQueryError(err instanceof Error ? err.message : String(err));
     }
   }
 
   function removeFilter(dim: string) {
+    clickRef.current++;
     setFilters((prev) => {
       const next = { ...prev };
       delete next[dim];
@@ -308,42 +351,14 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
     window.location.href = `/?${p.toString()}`;
   }
 
-  async function mysqlQuery(query: string): Promise<string> {
-    const res = await fetch("/api/mysql-query", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        host: mysqlForm.host,
-        port: parseInt(mysqlForm.port) || 3306,
-        user: mysqlForm.user,
-        password: mysqlForm.password,
-        database: mysqlForm.database,
-        query,
-      }),
-    });
-    if (!res.ok) {
-      const data = await res.json();
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
-    return res.text();
-  }
-
-  async function handleMysqlConnect() {
-    if (!mysqlForm.query.trim()) {
-      setError("Enter a SQL query.");
-      return;
-    }
+  async function exploreServer(next: ServerDatabase, name: string) {
+    await resetForNewData(next);
+    setTitle(name);
+    setBarMeasure("count");
+    setSource(null);
+    setOverrides({});
     setError(null);
-    setLoading(true);
-    try {
-      const text = await mysqlQuery(mysqlForm.query);
-      setTitle(mysqlForm.database || "MySQL");
-      await loadData(text, { name: `mysql:${mysqlForm.database}:${mysqlForm.query}` });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Unknown error";
-      setError(`MySQL error: ${message}`);
-      setLoading(false);
-    }
+    rawRef.current = null;
   }
 
   const aggregates = useMemo(
@@ -352,7 +367,9 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
   );
   const pageTitle = title || "Breakdown";
   const description = meta
-    ? `${dbRef.current.getTotalRows({}, "").toLocaleString()} rows, ${meta.dimensions.filter((d) => !d.endsWith(ETC)).length} dimensions, ${aggregates.length} measures`
+    ? `${totalRows.toLocaleString()} rows, ${meta.dimensions.filter((d) => !d.endsWith(ETC)).length} dimensions, ${aggregates.length} measures` +
+      (meta.summary ? `, summarized in ${meta.summary.rows.toLocaleString()} rows` : "") +
+      (db instanceof ServerDatabase && db.summaryTable ? `, from ${db.summaryTable}` : "")
     : "";
 
   function goHome() {
@@ -382,58 +399,6 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
     />
   );
 
-  const mysqlSource = (
-    <div className="dsr-card">
-      <h3>From a MySQL database</h3>
-      <div className="mysql-form">
-        <div className="mysql-row">
-          <input
-            type="text"
-            placeholder="Host"
-            value={mysqlForm.host}
-            onChange={(e) => setMysqlForm((f) => ({ ...f, host: e.target.value }))}
-          />
-          <input
-            type="text"
-            placeholder="Port"
-            value={mysqlForm.port}
-            onChange={(e) => setMysqlForm((f) => ({ ...f, port: e.target.value }))}
-            style={{ width: 70 }}
-          />
-        </div>
-        <div className="mysql-row">
-          <input
-            type="text"
-            placeholder="User"
-            value={mysqlForm.user}
-            onChange={(e) => setMysqlForm((f) => ({ ...f, user: e.target.value }))}
-          />
-          <input
-            type="password"
-            placeholder="Password"
-            value={mysqlForm.password}
-            onChange={(e) => setMysqlForm((f) => ({ ...f, password: e.target.value }))}
-          />
-        </div>
-        <input
-          type="text"
-          placeholder="Database"
-          value={mysqlForm.database}
-          onChange={(e) => setMysqlForm((f) => ({ ...f, database: e.target.value }))}
-        />
-        <textarea
-          placeholder="SELECT * FROM my_table"
-          value={mysqlForm.query}
-          onChange={(e) => setMysqlForm((f) => ({ ...f, query: e.target.value }))}
-          rows={2}
-        />
-        <button className="connect-btn" onClick={handleMysqlConnect}>
-          Connect &amp; Load
-        </button>
-      </div>
-    </div>
-  );
-
   const appSettings = meta ? (
     <>
       <h3>Breakdown</h3>
@@ -444,6 +409,13 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
             <option key={m} value={m}>{(meta.labels[m] || m).replace(/_/g, " ")}</option>
           ))}
           <option value="count">count</option>
+        </select>
+      </label>
+      <label style={{ marginLeft: 16 }}>
+        Dimensions:{" "}
+        <select value={layout} onChange={(e) => changeLayout(e.target.value as Layout)}>
+          <option value="top">across the top</option>
+          <option value="left">left panel</option>
         </select>
       </label>
       {source?.sql && (
@@ -468,6 +440,15 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
     </>
   ) : null;
 
+  // The Open page shows the settings only along with a schema, and a server
+  // database doesn't have one there, so they follow the server card.
+  const serverSource = (
+    <>
+      <ServerSource form={serverForm} onFormChange={setServerForm} onExplore={exploreServer} />
+      {db instanceof ServerDatabase && <div className="dsr-card">{appSettings}</div>}
+    </>
+  );
+
   // The Open page: choose a dataset, review the analysis, edit the schema.
   if ((!meta && !loading) || showImport) {
     return (
@@ -475,7 +456,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
         {banner}
         <OpenPage
           app="breakdown"
-          analysis={meta ? dbRef.current.analysis : null}
+          analysis={meta && db === dbRef.current ? dbRef.current.analysis : null}
           source={source}
           overrides={overrides}
           loading={loading}
@@ -484,7 +465,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
           onOpenFile={openFile}
           onApply={applyOverrides}
           onExplore={goExplore}
-          extraSources={hideImport ? undefined : mysqlSource}
+          extraSources={hideImport ? undefined : serverSource}
           appSettings={appSettings}
           hideSources={hideImport}
         />
@@ -528,7 +509,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
     <div className="breakdown-app">
       {banner}
 
-      <div className="content">
+      <div className={`content layout-${layout}`}>
         <div className="dimensions-div">
           {meta.dimensions
             .filter((dim) => isVisible(meta, dim, counts, filters, groupBy))
@@ -549,12 +530,19 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
               onSlideDim={slideDim}
             />
           ))}
+          {!!meta.summary?.removed.length && (
+            <div className="summary-note">
+              Left out to keep the summary small:{" "}
+              {meta.summary.removed.map((d) => (meta.labels[d] || d).replace(/_/g, " ")).join(", ")}
+            </div>
+          )}
         </div>
 
         <div className="main-panel">
+          {queryError && <p className="server-error" role="alert">{queryError}</p>}
           {showSummary ? (
             <Report
-              db={dbRef.current}
+              db={db}
               groupBy={groupBy}
               measures={meta.measures}
               aggregates={aggregates}
@@ -564,12 +552,18 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
               ordinal={meta.ordinal.has(groupBy)}
               labels={meta.labels}
               urlColumns={meta.urlColumns}
-              barMeasure={barMeasure}
+              barMeasure={meta.measures.includes(barMeasure) ? barMeasure : "count"}
               onAddFilter={addFilter}
               onDimValuesUpdated={handleDimValuesUpdated}
             />
           ) : (
-            <Detail db={dbRef.current} filters={filters} search={activeSearch} urlColumns={meta.urlColumns} />
+            <Detail
+              db={db}
+              filters={filters}
+              search={activeSearch}
+              urlColumns={meta.urlColumns}
+              maxRows={db instanceof ServerDatabase ? MAX_DETAIL_ROWS : undefined}
+            />
           )}
         </div>
       </div>

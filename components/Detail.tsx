@@ -1,13 +1,16 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from "react";
-import { BreakdownDatabase, Filters } from "@/lib/database";
+import React, { useLayoutEffect, useState } from "react";
+import type { Filters } from "@/lib/database";
+import type { BreakdownSource } from "@/lib/source";
 
 interface DetailProps {
-  db: BreakdownDatabase;
+  db: BreakdownSource;
   filters: Filters;
   search: string;
   urlColumns: Record<string, "image" | "link">;
+  /** The most rows that can be fetched or downloaded (server databases). */
+  maxRows?: number;
 }
 
 function renderCell(value: string, colType?: "image" | "link") {
@@ -18,22 +21,32 @@ function renderCell(value: string, colType?: "image" | "link") {
   return <a href={value} target="_blank" rel="noopener noreferrer">link</a>;
 }
 
-export default function Detail({ db, filters, search, urlColumns }: DetailProps) {
+export default function Detail({ db, filters, search, urlColumns, maxRows }: DetailProps) {
   const [header, setHeader] = useState<string[]>([]);
   const [rows, setRows] = useState<Record<string, string | number>[]>([]);
   const [limit, setLimit] = useState(100);
   const [orderBy, setOrderBy] = useState("");
   const [sortDir, setSortDir] = useState<"ASC" | "DESC">("DESC");
 
-  const runQuery = useCallback(() => {
-    const result = db.getDetail(filters, search, orderBy, sortDir, limit);
-    setHeader(result.header);
-    setRows(result.rows);
-  }, [db, filters, search, orderBy, sortDir, limit]);
+  const [error, setError] = useState("");
 
-  useEffect(() => {
-    runQuery();
-  }, [runQuery]);
+  useLayoutEffect(() => {
+    let current = true;
+    (async () => {
+      try {
+        const result = await db.getDetail(filters, search, orderBy, sortDir, limit);
+        if (!current) return;
+        setHeader(result.header);
+        setRows(result.rows);
+        setError("");
+      } catch (err: unknown) {
+        if (current) setError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      current = false;
+    };
+  }, [db, filters, search, orderBy, sortDir, limit]);
 
   function sortBy(column: string) {
     const sameColumn = column === orderBy;
@@ -46,8 +59,14 @@ export default function Detail({ db, filters, search, urlColumns }: DetailProps)
     setLimit((prev) => prev + 100);
   }
 
-  function downloadCSV() {
-    const result = db.getDetail(filters, search, orderBy, sortDir, 100000000);
+  async function downloadCSV() {
+    let result;
+    try {
+      result = await db.getDetail(filters, search, orderBy, sortDir, maxRows ?? 100000000);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+      return;
+    }
     const csvHeader = result.header.join("\t");
     const csvRows = result.rows
       .map((r) => result.header.map((h) => r[h]).join("\t"))
@@ -63,6 +82,7 @@ export default function Detail({ db, filters, search, urlColumns }: DetailProps)
   const upArrow = "▴";
   const downArrow = "▾";
 
+  if (error) return <p className="server-error" role="alert">{error}</p>;
   if (header.length === 0) return null;
 
   return (
@@ -94,7 +114,7 @@ export default function Detail({ db, filters, search, urlColumns }: DetailProps)
       </table>
       <div className="download-row">
         <button onClick={showMore}>+100</button>
-        <button onClick={downloadCSV}>Download</button>
+        <button onClick={downloadCSV}>{maxRows ? `Download (up to ${maxRows.toLocaleString()} rows)` : "Download"}</button>
       </div>
     </div>
   );
