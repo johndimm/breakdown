@@ -608,6 +608,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
               ordinal={meta.ordinal.has(groupBy)}
               labels={meta.labels}
               urlColumns={meta.urlColumns}
+              imageBases={meta.imageBases}
               barMeasure={meta.measures.includes(barMeasure) ? barMeasure : "count"}
               onAddFilter={addFilter}
               onDimValuesUpdated={handleDimValuesUpdated}
@@ -618,6 +619,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
               filters={filters}
               search={activeSearch}
               urlColumns={meta.urlColumns}
+              imageBases={meta.imageBases}
               maxRows={db instanceof ServerDatabase ? MAX_DETAIL_ROWS : undefined}
             />
           )}

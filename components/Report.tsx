@@ -3,6 +3,7 @@
 import React, { useEffect, useLayoutEffect, useState, useRef } from "react";
 import type { Filters } from "@/lib/database";
 import type { BreakdownSource } from "@/lib/source";
+import { resolveImage } from "@/lib/resolve-image";
 
 function formatNumber(num: number | null, isAvg?: boolean): string {
   if (num == null || !isFinite(num)) return "";
@@ -27,15 +28,16 @@ interface ReportProps {
   ordinal: boolean;
   labels: Record<string, string>;
   urlColumns: Record<string, "image" | "link">;
+  imageBases: Record<string, string>;
   barMeasure: string;
   onAddFilter: (dim: string, value: string) => void;
   onDimValuesUpdated: (dim: string, values: string[]) => void;
 }
 
-function renderCell(value: string, colType?: "image" | "link") {
+function renderCell(value: string, colType?: "image" | "link", imageBase?: string) {
   if (!colType || !value) return value;
   if (colType === "image") {
-    return <img src={value} alt="" style={{ maxHeight: 60 }} />;
+    return <img src={resolveImage(value, imageBase)} alt="" style={{ maxHeight: 60 }} />;
   }
   return <a href={value} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>link</a>;
 }
@@ -51,6 +53,7 @@ export default function Report({
   ordinal,
   labels,
   urlColumns,
+  imageBases,
   barMeasure,
   onAddFilter,
   onDimValuesUpdated,
@@ -251,7 +254,7 @@ export default function Report({
                             <tr key={di}>
                               {detailHeader.map((h, dj) => (
                                 <td key={dj}>
-                                  {renderCell(String(dr[h] ?? ""), urlColumns[h])}
+                                  {renderCell(String(dr[h] ?? ""), urlColumns[h], imageBases[h])}
                                 </td>
                               ))}
                             </tr>

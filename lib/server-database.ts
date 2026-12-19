@@ -35,6 +35,7 @@ export class ServerDatabase implements BreakdownSource {
       columns: [],
       multiValueColumns: new Set(),
       urlColumns: {},
+      imageBases: {},
       transforms: [],
       ordinal: new Set(ordered.map((d) => d.name)),
       numericDims: new Set(),

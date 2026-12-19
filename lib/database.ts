@@ -21,6 +21,8 @@ export interface DatasetMeta {
   /** List-valued dimensions. Each has a virtual "<name>_etc" companion. */
   multiValueColumns: Set<string>;
   urlColumns: Record<string, "image" | "link">;
+  /** Where the relative paths in an image column start. */
+  imageBases: Record<string, string>;
   transforms: Transform[];
   /** Dimensions whose values have a natural order (years, ranges, months). */
   ordinal: Set<string>;
@@ -175,6 +177,7 @@ export class BreakdownDatabase implements BreakdownSource {
     const labels: Record<string, string> = {};
     const measureAgg: Record<string, "SUM" | "AVG"> = {};
     const urlColumns: Record<string, "image" | "link"> = {};
+    const imageBases: Record<string, string> = {};
     const ordinal = new Set<string>();
     const numericDims = new Set<string>();
     const sortKeys: Record<string, string> = {};
@@ -209,6 +212,7 @@ export class BreakdownDatabase implements BreakdownSource {
       columns.push({ name: c.name, type: isMeasure ? "REAL" : "TEXT" });
 
       if (c.kind === "image" || c.kind === "link") urlColumns[c.name] = c.kind;
+      if (c.kind === "image" && c.imageBaseUrl) imageBases[c.name] = c.imageBaseUrl;
       if (c.role === "dimension") {
         scored.push({ name: c.name, score: c.score ?? 0 });
         if (c.ordinal) ordinal.add(c.name);
@@ -309,6 +313,7 @@ export class BreakdownDatabase implements BreakdownSource {
       columns,
       multiValueColumns: lists,
       urlColumns,
+      imageBases,
       transforms,
       ordinal,
       numericDims,

@@ -3,25 +3,27 @@
 import React, { useLayoutEffect, useState } from "react";
 import type { Filters } from "@/lib/database";
 import type { BreakdownSource } from "@/lib/source";
+import { resolveImage } from "@/lib/resolve-image";
 
 interface DetailProps {
   db: BreakdownSource;
   filters: Filters;
   search: string;
   urlColumns: Record<string, "image" | "link">;
+  imageBases: Record<string, string>;
   /** The most rows that can be fetched or downloaded (server databases). */
   maxRows?: number;
 }
 
-function renderCell(value: string, colType?: "image" | "link") {
+function renderCell(value: string, colType?: "image" | "link", imageBase?: string) {
   if (!colType || !value) return value;
   if (colType === "image") {
-    return <img src={value} alt="" style={{ maxHeight: 80 }} />;
+    return <img src={resolveImage(value, imageBase)} alt="" style={{ maxHeight: 80 }} />;
   }
   return <a href={value} target="_blank" rel="noopener noreferrer">link</a>;
 }
 
-export default function Detail({ db, filters, search, urlColumns, maxRows }: DetailProps) {
+export default function Detail({ db, filters, search, urlColumns, imageBases, maxRows }: DetailProps) {
   const [header, setHeader] = useState<string[]>([]);
   const [rows, setRows] = useState<Record<string, string | number>[]>([]);
   const [limit, setLimit] = useState(100);
@@ -106,7 +108,7 @@ export default function Detail({ db, filters, search, urlColumns, maxRows }: Det
           {rows.map((row, i) => (
             <tr key={i}>
               {header.map((h, j) => (
-                <td key={j}>{renderCell(String(row[h] ?? ""), urlColumns[h])}</td>
+                <td key={j}>{renderCell(String(row[h] ?? ""), urlColumns[h], imageBases[h])}</td>
               ))}
             </tr>
           ))}
