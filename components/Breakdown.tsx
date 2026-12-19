@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import Papa from "papaparse";
 import { parseSQLite, setWasmUrl, detectFormat, readFile, loadOverrides, saveOverrides } from "dataset-reader";
-import type { Overrides } from "dataset-reader";
+import type { Overrides, Repeated } from "dataset-reader";
 import { OpenPage } from "dataset-reader/reader/open-page.js";
 import { BreakdownDatabase, DatasetMeta, Filters, ETC, MAX_DIMENSION_CARDINALITY, baseOf, getWasmUrl } from "@/lib/database";
 import type { BreakdownSource } from "@/lib/source";
@@ -69,7 +69,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
   const [error, setError] = useState<string | null>(null);
   const [title, setTitle] = useState(initialTitle);
   // Rows as read, before analysis, so schema edits can be re-applied.
-  const rawRef = useRef<{ rows: Record<string, string>[]; sql?: string; table?: string } | null>(null);
+  const rawRef = useRef<{ rows: Record<string, string>[]; sql?: string; table?: string; repeated?: Repeated[] } | null>(null);
   const [source, setSource] = useState<{ name?: string; url?: string; sql?: string; table?: string } | null>(null);
   const [overrides, setOverrides] = useState<Overrides>({});
 
@@ -130,13 +130,13 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
 
   // A new dataset: remember the raw rows and apply any saved schema edits.
   const loadRows = useCallback(
-    async (rows: Record<string, string>[], sourceSql?: string, table?: string, src?: { name?: string; url?: string }) => {
+    async (rows: Record<string, string>[], sourceSql?: string, table?: string, src?: { name?: string; url?: string }, repeated?: Repeated[]) => {
       const s = { ...(src || {}), sql: sourceSql, table };
       const ov = loadOverrides(overridesKey(s));
-      rawRef.current = { rows, sql: sourceSql, table };
+      rawRef.current = { rows, sql: sourceSql, table, repeated };
       setSource(s);
       setOverrides(ov);
-      await dbRef.current.loadRows(rows, { imageBaseUrl, viewSql: sourceSql, overrides: ov });
+      await dbRef.current.loadRows(rows, { imageBaseUrl, viewSql: sourceSql, overrides: ov, repeated });
       await resetForNewData(dbRef.current);
     },
     [imageBaseUrl, resetForNewData]
@@ -151,7 +151,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
     setShowImport(false);
     setLoading(true);
     try {
-      await dbRef.current.loadRows(raw.rows, { imageBaseUrl, viewSql: raw.sql, overrides: ov });
+      await dbRef.current.loadRows(raw.rows, { imageBaseUrl, viewSql: raw.sql, overrides: ov, repeated: raw.repeated });
       await resetForNewData(dbRef.current);
     } catch (err: unknown) {
       setError("Error applying changes: " + (err instanceof Error ? err.message : String(err)));
@@ -195,7 +195,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
       try {
         setWasmUrl(new URL(getWasmUrl(), window.location.href).href);
         const result = await parseSQLite(buffer);
-        await loadRows(result.rows, result.sql, result.source, src);
+        await loadRows(result.rows, result.sql, result.source, src, result.repeated);
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : "Unknown error";
         setError("Error loading database: " + message);
@@ -368,7 +368,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
   async function showFile(result: Awaited<ReturnType<typeof readFile>>, name: string) {
     try {
       setTitle(name.replace(/\.[^.]+$/, ""));
-      await loadRows(result.rows, result.sql, result.source, { name });
+      await loadRows(result.rows, result.sql, result.source, { name }, result.repeated);
     } catch (err: unknown) {
       fileFailed(name, err);
     } finally {

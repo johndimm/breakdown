@@ -241,26 +241,30 @@ export default function Report({
                 {isExpanded && (
                   <tr className="detail-expand-row">
                     <td colSpan={colSpan}>
-                      <table className="detail-inline">
-                        <thead>
-                          <tr>
-                            {detailHeader.map((h, hi) => (
-                              <th key={hi}>{h.replace(/_/g, " ")}</th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {detailRows.map((dr, di) => (
-                            <tr key={di}>
-                              {detailHeader.map((h, dj) => (
-                                <td key={dj}>
-                                  {renderCell(String(dr[h] ?? ""), urlColumns[h], imageBases[h])}
-                                </td>
+                      <div className="detail-fit">
+                        <div className="detail-scroll">
+                          <table className="detail-inline">
+                            <thead>
+                              <tr>
+                                {detailHeader.map((h, hi) => (
+                                  <th key={hi}>{h.replace(/_/g, " ")}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {detailRows.map((dr, di) => (
+                                <tr key={di}>
+                                  {detailHeader.map((h, dj) => (
+                                    <td key={dj}>
+                                      {renderCell(String(dr[h] ?? ""), urlColumns[h], imageBases[h])}
+                                    </td>
+                                  ))}
+                                </tr>
                               ))}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
                     </td>
                   </tr>
                 )}

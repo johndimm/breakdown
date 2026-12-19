@@ -27,6 +27,14 @@ declare module "dataset-reader" {
     auto?: { role: string; agg?: "SUM" | "AVG" };
   }
 
+  /** A table whose rows repeat in the fact view: its numbers are not measures. */
+  export interface Repeated {
+    table: string;
+    uses: number;
+    rows: number;
+    columns: string[];
+  }
+
   /** Schema edits from the Open page. */
   export interface Overrides {
     columns?: Record<string, { role?: "dimension" | "measure" | "both" | "detail" | "hidden"; agg?: "SUM" | "AVG" }>;
@@ -47,12 +55,12 @@ declare module "dataset-reader" {
 
   export function analyzeDataset(
     rows: Record<string, string>[],
-    options?: { imageBaseUrl?: string; overrides?: Overrides }
+    options?: { imageBaseUrl?: string; overrides?: Overrides; repeated?: Repeated[] }
   ): Analysis;
   export function readFile(
     file: File,
     options?: { table?: string }
-  ): Promise<{ columns: string[]; rows: Record<string, string>[]; tables?: string[]; source?: string; sql?: string }>;
+  ): Promise<{ columns: string[]; rows: Record<string, string>[]; tables?: string[]; source?: string; sql?: string; repeated?: Repeated[] }>;
   export function loadOverrides(key: string): Overrides;
   export function saveOverrides(key: string, overrides: Overrides): void;
   export function binIndex(bins: Bins, v: number | null): number;
@@ -63,7 +71,7 @@ declare module "dataset-reader" {
   export function parseSQLite(
     buffer: ArrayBuffer,
     options?: { table?: string }
-  ): Promise<{ columns: string[]; rows: Record<string, string>[]; tables: string[]; source: string; sql?: string }>;
+  ): Promise<{ columns: string[]; rows: Record<string, string>[]; tables: string[]; source: string; sql?: string; repeated?: Repeated[] }>;
 }
 
 declare module "dataset-reader/reader/open-page.js" {

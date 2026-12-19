@@ -392,6 +392,8 @@ button:focus {
 
 .report-div {
   overflow: auto;
+  /* Lets open detail size itself to the visible width (100cqw). */
+  container-type: inline-size;
 }
 
 .report-div td,
@@ -493,13 +495,30 @@ button:focus {
   background: #f8f8ff;
 }
 
+/* Open detail has no say in the width of the report's columns. */
+.detail-fit {
+  contain: inline-size;
+}
+
+/* It is as wide as the view and scrolls by itself, both scrollbars in reach. */
+.detail-scroll {
+  position: sticky;
+  left: 0;
+  width: calc(100cqw - 3px);
+  max-height: 60vh;
+  overflow: auto;
+}
+
 .detail-inline {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   font-size: 12px;
   border: none;
 }
 
 .detail-inline th {
+  position: sticky;
+  top: 0;
   background: #e8e8f0;
   padding: 3px 6px;
   text-align: left;
@@ -507,6 +526,8 @@ button:focus {
 }
 
 .detail-inline td {
+  max-width: 320px;
+  overflow-wrap: anywhere;
   padding: 3px 6px;
   border-bottom: 1px solid #e0e0e0;
 }

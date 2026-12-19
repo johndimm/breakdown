@@ -1,5 +1,5 @@
 import { analyzeDataset, binIndex } from "dataset-reader";
-import type { Analysis, AnalyzedColumn, Overrides } from "dataset-reader";
+import type { Analysis, AnalyzedColumn, Overrides, Repeated } from "dataset-reader";
 import type { BreakdownSource } from "./source";
 
 export interface ColumnInfo {
@@ -160,10 +160,10 @@ export class BreakdownDatabase implements BreakdownSource {
    */
   async loadRows(
     rows: Record<string, string>[],
-    options: { imageBaseUrl?: string; viewSql?: string; overrides?: Overrides } = {}
+    options: { imageBaseUrl?: string; viewSql?: string; overrides?: Overrides; repeated?: Repeated[] } = {}
   ) {
     if (rows.length === 0) throw new Error("No rows found");
-    const analysis = analyzeDataset(rows, { imageBaseUrl: options.imageBaseUrl, overrides: options.overrides });
+    const analysis = analyzeDataset(rows, { imageBaseUrl: options.imageBaseUrl, overrides: options.overrides, repeated: options.repeated });
     this._analysis = analysis;
     this._viewSql = options.viewSql || null;
 
@@ -200,20 +200,23 @@ export class BreakdownDatabase implements BreakdownSource {
     let rangeCount = 0;
     for (const c of cols) {
       const isMeasure = c.role === "measure";
+      // A number that repeats in the view (the grain rule) groups by its ranges only.
+      const isRanged = c.role === "dimension" && c.kind === "number";
+      const isNumber = isMeasure || isRanged;
       stored.push({
         name: c.name,
-        type: isMeasure ? "REAL" : "TEXT",
+        type: isNumber ? "REAL" : "TEXT",
         get: (i) => {
           const v = analysis.rows[i][c.name];
-          if (isMeasure) return v == null || v === "" ? null : Number(v);
+          if (isNumber) return v == null || v === "" ? null : Number(v);
           return v == null ? "" : String(v);
         },
       });
-      columns.push({ name: c.name, type: isMeasure ? "REAL" : "TEXT" });
+      columns.push({ name: c.name, type: isNumber ? "REAL" : "TEXT" });
 
       if (c.kind === "image" || c.kind === "link") urlColumns[c.name] = c.kind;
       if (c.kind === "image" && c.imageBaseUrl) imageBases[c.name] = c.imageBaseUrl;
-      if (c.role === "dimension") {
+      if (c.role === "dimension" && !isRanged) {
         scored.push({ name: c.name, score: c.score ?? 0 });
         if (c.ordinal) ordinal.add(c.name);
         if (c.ordinal && c.kind !== "year" && c.derived !== "month") numericDims.add(c.name);
@@ -225,8 +228,8 @@ export class BreakdownDatabase implements BreakdownSource {
         measureAgg[c.name] = (c.agg as "SUM" | "AVG") || "AVG";
         labels[c.name] = unitLabel(c);
       }
-      // Numeric measures also get a range dimension for grouping.
-      if (isMeasure && c.bins && (c.cardinality ?? 0) >= 15 && rangeCount++ < MAX_RANGE_DIMS) {
+      // Numbers also get a range dimension for grouping.
+      if (isNumber && c.bins && (c.cardinality ?? 0) >= 15 && rangeCount++ < MAX_RANGE_DIMS) {
         const bins = c.bins;
         const rName = `${c.name}_range`;
         const sName = `${rName}__sort`;
