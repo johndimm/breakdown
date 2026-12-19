@@ -257,6 +257,11 @@ button:focus {
   flex-direction: column;
 }
 
+/* Without a width, the auto margins of the Open page let the schema table widen it. */
+.breakdown-app > .dsr-open {
+  width: 100%;
+}
+
 .content {
   display: flex;
   flex: 1;

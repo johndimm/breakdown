@@ -10,7 +10,8 @@ function BreakdownPage() {
   const imageBaseUrl = searchParams.get("imageBaseUrl") || undefined;
   const title = searchParams.get("title") || undefined;
 
-  return <Breakdown csvUrl={csvUrl} imageBaseUrl={imageBaseUrl} title={title} />;
+  // A new address is a new dataset: start clean, with nothing left from the last one.
+  return <Breakdown key={searchParams.toString()} csvUrl={csvUrl} imageBaseUrl={imageBaseUrl} title={title} />;
 }
 
 export default function Page() {

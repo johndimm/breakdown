@@ -19,6 +19,13 @@ import Footer from "./Footer";
 type Layout = "top" | "left";
 const LAYOUT_KEY = "breakdown:layout";
 
+// What was opened while a URL dataset was showing, on its way to "/": the address
+// must stop naming that dataset, and its title and image base don't apply to it.
+type Opened =
+  | { kind: "file"; result: Awaited<ReturnType<typeof readFile>>; name: string }
+  | { kind: "server"; db: ServerDatabase; name: string; form: typeof EMPTY_SERVER_FORM };
+let opened: Opened | null = null;
+
 function isVisible(meta: DatasetMeta, dim: string, counts: Record<string, number>, filters: Filters, groupBy: string) {
   if (filters[dim] != null) return true;
   if (dim.endsWith(ETC) && meta.multiValueColumns.has(baseOf(dim))) {
@@ -58,7 +65,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
   // Number of the latest click, so a slower, older one can't overwrite it.
   const clickRef = useRef(0);
   const [meta, setMeta] = useState<DatasetMeta | null>(null);
-  const [loading, setLoading] = useState(!!(csvUrl || directCsvUrl || directDbUrl));
+  const [loading, setLoading] = useState(!!(csvUrl || directCsvUrl || directDbUrl || opened));
   const [error, setError] = useState<string | null>(null);
   const [title, setTitle] = useState(initialTitle);
   // Rows as read, before analysis, so schema edits can be re-applied.
@@ -77,7 +84,7 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
   const [searchText, setSearchText] = useState("");
   const [activeSearch, setActiveSearch] = useState("");
 
-  const [serverForm, setServerForm] = useState(EMPTY_SERVER_FORM);
+  const [serverForm, setServerForm] = useState(() => (opened?.kind === "server" ? opened.form : EMPTY_SERVER_FORM));
 
   // Where the dimensions go. A setting of this browser, not of the dataset.
   const [layout, setLayout] = useState<Layout>("top");
@@ -117,7 +124,6 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
     setDimValues({});
     setActiveSearch("");
     setSearchText("");
-    setShowImport(false);
   }, []);
 
   const overridesKey = (src: { name?: string; url?: string } | null) => (src ? src.url || (src.name ? "file:" + src.name : "") : "");
@@ -142,12 +148,14 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
     if (!raw) return;
     saveOverrides(overridesKey(source), ov);
     setOverrides(ov);
+    setShowImport(false);
     setLoading(true);
     try {
       await dbRef.current.loadRows(raw.rows, { imageBaseUrl, viewSql: raw.sql, overrides: ov });
       await resetForNewData(dbRef.current);
     } catch (err: unknown) {
       setError("Error applying changes: " + (err instanceof Error ? err.message : String(err)));
+      setShowImport(true);
     } finally {
       setLoading(false);
     }
@@ -329,16 +337,40 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
       });
   }, [directDbUrl, initialTitle, loadSqlite]);
 
+  // Leave the Open page when the load starts, not when it ends, so that
+  // clicking Open during the load sticks.
   async function openFile(file: File) {
-    setTitle(file.name.replace(/\.[^.]+$/, ""));
+    setShowImport(false);
     setLoading(true);
     setError(null);
+    let result: Awaited<ReturnType<typeof readFile>>;
     try {
       setWasmUrl(new URL(getWasmUrl(), window.location.href).href);
-      const result = await readFile(file);
-      await loadRows(result.rows, result.sql, result.source, { name: file.name });
+      result = await readFile(file);
     } catch (err: unknown) {
-      setError(`Could not read ${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+      fileFailed(file.name, err);
+      setLoading(false);
+      return;
+    }
+    if (csvUrl) {
+      opened = { kind: "file", result, name: file.name };
+      window.history.pushState(null, "", "/");
+      return;
+    }
+    await showFile(result, file.name);
+  }
+
+  function fileFailed(name: string, err: unknown) {
+    setError(`Could not read ${name}: ${err instanceof Error ? err.message : String(err)}`);
+    setShowImport(true);
+  }
+
+  async function showFile(result: Awaited<ReturnType<typeof readFile>>, name: string) {
+    try {
+      setTitle(name.replace(/\.[^.]+$/, ""));
+      await loadRows(result.rows, result.sql, result.source, { name });
+    } catch (err: unknown) {
+      fileFailed(name, err);
     } finally {
       setLoading(false);
     }
@@ -352,7 +384,13 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
   }
 
   async function exploreServer(next: ServerDatabase, name: string) {
+    if (csvUrl) {
+      opened = { kind: "server", db: next, name, form: serverForm };
+      window.history.pushState(null, "", "/");
+      return;
+    }
     await resetForNewData(next);
+    setShowImport(false);
     setTitle(name);
     setBarMeasure("count");
     setSource(null);
@@ -360,6 +398,24 @@ export default function Breakdown({ csvUrl, imageBaseUrl, directCsvUrl, directDb
     setError(null);
     rawRef.current = null;
   }
+
+  useEffect(() => {
+    if (csvUrl || !opened) return;
+    const next = opened;
+    opened = null;
+    if (next.kind === "file") {
+      showFile(next.result, next.name);
+    } else {
+      exploreServer(next.db, next.name)
+        .catch((err: unknown) => {
+          setError(err instanceof Error ? err.message : String(err));
+          setShowImport(true);
+        })
+        .finally(() => setLoading(false));
+    }
+    // Once, on arrival at "/".
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const aggregates = useMemo(
     () => meta?.measures.filter((m) => m !== "count") || [],
